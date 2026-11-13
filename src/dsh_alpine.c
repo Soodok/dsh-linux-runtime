@@ -838,6 +838,13 @@ static int  g_env_count;
 // 首次启动时即使继承宿主 envp，也必须用容器自己的 PATH。
 // 宿主 PATH 是 /system/bin 那一套，直接继承会让 cat/gzip 全部 not found。
 static int  g_force_container_path;
+// 容器内默认 PATH（v1.7.8 复查）：**必须**把 /eng/bin 排在首位。
+// 执行器（LinuxContainerRunner.doExec）虽然把 PATH 设成了含 /eng/bin 的版本，
+// 但本 loader 在首次 exec 时会把「宿主那套」或 g_force_container_path 标记的
+// PATH 一律替换成这里的默认值 —— 早先这 4 处硬编码都不含 /eng/bin，于是
+// `dev linux exec` 的容器里 `echo $PATH` 只有发行版目录、`scr` / `dev` 全部
+// not found（真机实测：/eng/bin 里 87 个门脚本都在，就是 PATH 指不到）。
+#define DSH_DEFAULT_PATH "/eng/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 /**
  * 判断一个 PATH 值是不是「Android 宿主那套」。
@@ -901,9 +908,53 @@ static int utoa_(char *d, unsigned long v) {
 // USER / LOGNAME 也一并丢掉，后果是 App 显式传进来的 `HOME=/dsh`、
 // `TMPDIR=/tmp` 被静默覆盖回 `/root`：登录 shell 读不到 /dsh 下的用户配置，
 // 引擎与终端看到的 HOME 与 App 预期不一致（实测 HOME=/root 而非 /dsh）。
+// 宿主环境里**不能带进容器**的变量。
+//
+// 判据是「值在容器里没有意义」，不是「名字敏感」：
+//   - PREFIX / ANDROID_* / BOOTCLASSPATH：Android 的路径，容器是 Alpine
+//   - SHELL：宿主的 /system/bin/sh 在容器里不存在，容器侧另行补 /bin/sh
+//   - TMPDIR / TMP / TEMP：宿主临时目录在容器里不存在（实测泄漏进去会让
+//     dsh-spill-local 的 mkdtemp 直接 ENOENT，插件 activate 失败）
+//
+// ★ LD_LIBRARY_PATH 与 LD_PRELOAD **不能无条件丢**。
+//   曾经它们在这个表里，理由是「宿主的库路径在容器里没意义」—— 对宿主自己
+//   传进来的值成立，但代码没有区分「主进程启动时继承的宿主值」与
+//   「用户在容器内 export 的值」，一律砍掉。
+//   后果（实测）：容器里 `export LD_LIBRARY_PATH=...然后再 exec` 的结果是
+//   **子进程拿不到这个变量**；而 Alpine 的 openjdk8/11/17/21 的 java 可执行
+//   文件 NEEDED libjli.so，靠 `$ORIGIN/../lib/amd64/jli` 的 RUNPATH 定位，
+//   我们的 loader 不展开 $ORIGIN（见 47 条同族的 48 条），于是只能靠
+//   LD_LIBRARY_PATH 兜底 —— 变量被砍就完全起不来。
+//   现在改为：**只丢「值看起来像 Android 宿主路径」的那一份**，
+//   容器内 export 的（值以 / 开头且不像宿主前缀）照常传递。
+static int looks_like_host_path(const char *v) {
+    static const char *pfx[] = {
+        "/data/", "/system/", "/system_ext/", "/product/", "/odm/",
+        "/vendor/", "/apex/", "/storage/emulated/", "/mnt/",
+    };
+    for (unsigned i = 0; i < sizeof(pfx) / sizeof(pfx[0]); i++) {
+        const char *p = pfx[i];
+        unsigned k = 0;
+        while (p[k] && v[k] == p[k]) k++;
+        if (!p[k]) return 1;
+    }
+    return 0;
+}
+
 static int env_drop_host(const char *e) {
+    // LD_LIBRARY_PATH / LD_PRELOAD：按值判断（见上）
+    {
+        static const char *ld[] = { "LD_LIBRARY_PATH", "LD_PRELOAD" };
+        for (unsigned i = 0; i < 2; i++) {
+            const char *b = ld[i];
+            unsigned k = 0;
+            while (b[k] && e[k] == b[k]) k++;
+            if (b[k] || e[k] != '=') continue;
+            return looks_like_host_path(e + k + 1) ? 1 : 0;
+        }
+    }
     static const char *bad[] = {
-        "PREFIX", "LD_LIBRARY_PATH", "LD_PRELOAD", "SHELL",
+        "PREFIX", "SHELL",
         "BOOTCLASSPATH", "ASEC_MOUNTPOINT", "EXTERNAL_STORAGE",
         "ANDROID_DATA", "ANDROID_ROOT", "ANDROID_STORAGE", "ANDROID_ART_ROOT",
         "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT", "ANDROID_RUNTIME_ROOT",
@@ -1133,14 +1184,31 @@ static __attribute__((noinline)) void child_run_raw(long argc_dummy) {
     unsigned long ispan = ihi - ilo;
     (void)ispan;
     if (!guest_static) {
-        // 整段预留 anon RW（段间空隙为零页，可读写），随后文件映射覆盖文件部分
-        long rv = raw6(SYS_mmap, (long)(IHI + ilo), (long)ispan, 3 /*RW*/,
+        // 整段预留 anon RW（段间空隙为零页，可读写），随后文件映射覆盖文件部分。
+        //
+        // ★不能只靠 MAP_FIXED_NOREPLACE(0x100000)：它是 **Linux 4.17** 才有的标志。
+        //   老内核（实测 Android 模拟器 emulator-5554 是 **3.18.91**）不认识这个位，
+        //   会把它当「不认识的标志」忽略掉 —— 请求变成普通的 hint 型 mmap，
+        //   内核可以（也确实）返回**别的地址**，而下面 PT_LOAD 的 MAP_FIXED 与
+        //   慢路径的 pread64 全都按 IHI+ilo 这个绝对值来算 → 写进未映射区。
+        //   实测症状：mmap 返回 0x7e66ba588000（不是 0x7000000000），随后
+        //   `pread64(4, 0x70000a1aa0, 2404, 658080) = -1 EFAULT` → exit_group(131)
+        //   → 容器内所有需要 fork+exec 的操作（shell 跑任何外部命令、gcc 拉 cc1/as/ld）
+        //   全部静默失败。
+        //   修法：**必须校验返回地址 == 请求地址**，不等就用 MAP_FIXED 严格重来。
+        long want = (long)(IHI + ilo);
+        long rv = raw6(SYS_mmap, want, (long)ispan, 3 /*RW*/,
                        0x22 /*PRIVATE|ANON*/ | 0x100000 /*FIXED_NOREPLACE*/, -1, 0);
+        if (rv >= 0 && rv > -4096 && rv != want) {
+            // 内核给了别处：先撤掉这段「跑偏」的映射，再用 MAP_FIXED 严格落位
+            raw6(SYS_munmap, rv, (long)ispan, 0, 0, 0, 0);
+            rv = -1;
+        }
         if (rv < 0 && rv > -4096) {
-            raw6(SYS_munmap, (long)(IHI + ilo), (long)ispan, 0, 0, 0, 0);
-            rv = raw6(SYS_mmap, (long)(IHI + ilo), (long)ispan, 3, 0x32, -1, 0);
+            rv = raw6(SYS_mmap, want, (long)ispan, 3 /*RW*/, 0x32 /*PRIVATE|ANON|FIXED*/, -1, 0);
         }
         if (rv < 0 && rv > -4096) raw6(SYS_exit_group, 123, 0, 0, 0, 0, 0);
+        if (rv != want) raw6(SYS_exit_group, 123, 0, 0, 0, 0, 0);
     }
     if (!guest_static) {
         for (int i = 0; i < ieh->e_phnum; i++) {
@@ -1163,13 +1231,19 @@ static __attribute__((noinline)) void child_run_raw(long argc_dummy) {
     if (glo == ~0UL) raw6(SYS_exit_group, 122, 0, 0, 0, 0, 0);
     unsigned long gspan = ghi - glo;
     {
-        long rv = raw6(SYS_mmap, (long)(GHI + glo), (long)gspan, 3 /*RW*/,
+        // 同上：FIXED_NOREPLACE 在 4.17 之前的内核上会被忽略，必须校验落位地址。
+        long gwant = (long)(GHI + glo);
+        long rv = raw6(SYS_mmap, gwant, (long)gspan, 3 /*RW*/,
                        0x22 | 0x100000, -1, 0);
+        if (rv >= 0 && rv > -4096 && rv != gwant) {
+            raw6(SYS_munmap, rv, (long)gspan, 0, 0, 0, 0);
+            rv = -1;
+        }
         if (rv < 0 && rv > -4096) {
-            raw6(SYS_munmap, (long)(GHI + glo), (long)gspan, 0, 0, 0, 0);
-            rv = raw6(SYS_mmap, (long)(GHI + glo), (long)gspan, 3, 0x32, -1, 0);
+            rv = raw6(SYS_mmap, gwant, (long)gspan, 3, 0x32 /*FIXED*/, -1, 0);
         }
         if (rv < 0 && rv > -4096) raw6(SYS_exit_group, 121, 0, 0, 0, 0, 0);
+        if (rv != gwant) raw6(SYS_exit_group, 121, 0, 0, 0, 0, 0);
     }
     for (int i = 0; i < geh->e_phnum; i++) {
         if (gph[i].p_type != PT_LOAD) continue;
@@ -1451,6 +1525,63 @@ static long guest_open(const char *path, long flags) {
     if (bind_map(path, buf)) return raw6(SYS_openat, -100 /*AT_FDCWD*/, (long)buf, flags, 0, 0, 0);
     make_rel(buf, path);
     return raw6(SYS_openat, g_rootfs_fd, (long)buf, flags, 0, 0, 0);
+}
+
+// ★link() 的「复制兜底」（v1.7.15，真机 2026-11-13 定位）。
+//
+// 背景：Android 的 SELinux 对 app 域（untrusted_app_27 / runas_app）**整体不给**
+// app_data_file 的 link 权限 —— 策略里 base_typeattr_256 的 file 权限集是
+//   ioctl read write create getattr setattr lock append map unlink rename open ...
+// 根本没有 link，而且还有 dontaudit 规则，所以连 avc: denied { link } 都不打。
+//
+// 实测（PLZ110 / Android 16 / 同一 app 域，scontext=u:r:runas_app:s0:c243,...）：
+//   ln a b                     → Permission denied
+//   ln -s a b                  → 成功
+//   cp -p a b / touch b / : > b → 全部成功
+// 所以「ls -l 权限全对、cp 能写、只有 link 不行」，极易误判成属主或标签问题。
+//
+// 后果：dpkg 每次写 status / diversions 之前都要 link() 一份旧文件当备份，于是
+// 所有 dpkg -i / dpkg --configure 一律报
+//   dpkg: error creating new backup file '/var/lib/dpkg/status-old': Permission denied
+// 这正是「Ubuntu 装包必失败」的真实根因，与备份文件是否存在、标签是否漂移都无关
+// （清备份、restorecon 都不解决问题 —— 两种都试过，200 多轮才回到这一行）。
+// Termux 的解法是 link2symlink；这里直接做复制，语义更准确：备份本就该是快照，
+// 之后写新文件不会污染它，而 link2symlink 需要 guest 侧感知「链接不是链接」。
+//
+// 顺序：**先试真 link，失败才复制**。ksu/su 域允许 link、模拟器也允许，所以那两条
+// 路径的行为一字不变；只有被 SELinux 拒掉时才走这里。
+//
+// 缓冲 4KB：本函数在 SIGSYS handler 内被调用，handler 跑在 64KB altstack 上，
+// 再叠 4KB 是实测可接受的上限（旧注释记过：多开两个 PATH_MAX 会把 rg 的并发
+// 崩溃率从 3/15 放大到 10/15）。
+static int ldr_link_denied(long rc) {
+    // EPERM(1) / EACCES(13) / EOPNOTSUPP(95) / EROFS(30)
+    return rc == -1 || rc == -13 || rc == -95 || rc == -30;
+}
+
+static long ldr_copy_link(long ofd, const char *op, long nfd, const char *np) {
+    long in = raw6(SYS_openat, ofd, (long)op, 0 /*O_RDONLY*/, 0, 0, 0);
+    if (in < 0) return in;
+    // O_WRONLY(1)|O_CREAT(64)|O_EXCL(128)：目标已存在时与 link() 一样返回 EEXIST
+    long out = raw6(SYS_openat, nfd, (long)np, 1 | 64 | 128, 0644, 0, 0);
+    if (out < 0) { raw6(SYS_close, in, 0, 0, 0, 0, 0); return out; }
+    char cbuf[4096];
+    long rc = 0;
+    for (;;) {
+        long n = raw6(SYS_read, in, (long)cbuf, (long)sizeof(cbuf), 0, 0, 0);
+        if (n < 0) { rc = n; break; }
+        if (n == 0) break;
+        long off = 0;
+        while (off < n) {
+            long w = raw6(SYS_write, out, (long)(cbuf + off), n - off, 0, 0, 0);
+            if (w <= 0) { rc = (w < 0) ? w : -5; break; }
+            off += w;
+        }
+        if (rc < 0) break;
+    }
+    raw6(SYS_close, in, 0, 0, 0, 0, 0);
+    raw6(SYS_close, out, 0, 0, 0, 0, 0);
+    return rc;
 }
 
 // /dev 节点不能从 rootfs 里找（非 root 无权 mknod），必须透传到宿主真实节点。
@@ -1897,7 +2028,17 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             //   loader --dsh-reexec-v1 --rootfs <R> --interp <I> --guest <G> <guest argv...>
             // 注意：这些字符串必须复制到本进程内（旧 guest 映射在 exec 后消失，
             //   但内核在替换 mm 之前会把 argv/envp 复制到新栈，所以传旧地址本身是安全的）。
-            static char *na[32];
+            // 容量必须 ≥ 2 + 2*MAX_BIND + 6 + 1 = 41：
+            //   "dsh-alpine" + "--dsh-reexec-v1"        2
+            //   每条 bind 两个槽位（"-m" + "g:h"）       2*MAX_BIND = 32
+            //   --rootfs / --interp / --guest 三组       6
+            //   结尾 NULL                                1
+            // ★原先写成 32（v1.7.7 复查）：MAX_BIND=16 时 k = 2 + 2*B + 6 = 2B + 8，
+            //   B=12 就到 32 —— 正好写到相邻的 gv2[0] 上（符号表实测 na 在 0x232070、
+            //   大小 0x100 = 32 个指针，gv2 紧随其后）。当时被下面 1992 行「重新赋值
+            //   gv2[0..g_argv_count-1]」意外掩蔽，但那是越界写，不是安全。
+            //   85757ba1 把典型 bind 数从 9 抬到 12，等于刚踩上线。
+            static char *na[48];
             static char *gv2[256];
             static char rfs[PATH_MAX], itp[PATH_MAX], gst[PATH_MAX];
             // ★bind 表也必须带过去，否则重执行后映射全丢（实测 /sdcard 变回 rootfs 内空目录）
@@ -1908,7 +2049,10 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             int k = 0;
             na[k++] = (char *)"dsh-alpine";
             na[k++] = (char *)"--dsh-reexec-v1";
-            for (int bi = 0; bi < g_bind_n && k < 28; bi++) {
+            // 守卫与容量**同源**：每条 bind 要给 2 个槽位，之后固定再放 6 个参数与 1 个 NULL，
+            // 故 k 最多到 40（旧守卫写成 k<28，第 14 条起的 bind 会被静默丢弃 ——
+            // 容器里那个挂载点直接消失，症状比崩溃更难查）。
+            for (int bi = 0; bi < g_bind_n && k < 40; bi++) {
                 int o = 0;
                 for (int j = 0; j < g_bind_glen[bi]; j++) bspec[bi][o++] = g_bind_g[bi][j];
                 bspec[bi][o++] = (char)58;
@@ -2069,29 +2213,39 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             r[0] = (unsigned long long)raw6(nr, (long)lp, a1, a2, a3, a4, a5);
             return;
         }
-        // ★readlink("/proc/self/exe") 必须在 dev_passthrough 之前拦下。
+        // ★ /proc/self/exe 必须在 dev_passthrough **之前**处理。
         //
-        //   /proc 整棵前缀是透传给宿主的，于是老式 readlink 原样转发给内核，
-        //   内核按**宿主进程**解析，返回 loader 自己的宿主路径
-        //       /data/data/app.dsh.mobile/files/linux/runner/dsh_alpine
-        //   而 guest 期待的是它自己那条路径。
+        //   为什么：/proc 整棵前缀是透传给宿主内核的（dev_passthrough 命中），
+        //   而宿主内核按**宿主进程**解析 /proc/self/exe，返回的必然是加载器
+        //   自己的路径（实测 /data/local/tmp/ax）。任何靠它推 $ORIGIN 的程序
+        //   都会算错自己的安装位置。
         //
-        //   后果（实测装完 openjdk17 后 `java -version`）：
-        //       Error loading shared library libjli.so: No such file or directory
-        //       Error relocating ...: JLI_Launch: symbol not found
-        //   java 的 RPATH 是 `$ORIGIN:$ORIGIN/../lib`，musl 解析 $ORIGIN 时会
-        //   readlink(/proc/self/exe) 取自身路径 —— 拿到 loader 的宿主路径后拼出
-        //   `/data/.../runner/../lib`，libjli.so 自然找不到。所有依赖 $ORIGIN
-        //   的二进制（java、node 的某些发行版、带 RPATH 的第三方程序）全废。
+        //   实测后果（Alpine 的 openjdk8/11/17/21 全部起不来）：
+        //     readlink("/proc/self/exe") -> /data/local/tmp/ax
+        //     -> JRE 根算成 /data/local/tmp
+        //     -> Error: could not find libjava.so
+        //     -> Could not find Java SE Runtime Environment
+        //   而 java 二进制本身是好的（清单正常、ldd 全解析），报错完全指向
+        //   「JRE 装坏了」这个错误方向。
         //
-        //   readlinkat 分支早有这个特判（见下面单路径 *at 段的
-        //   is_proc_self_exe），但 x86_64 独有的老式 readlink 漏了 ——
-        //   而 musl 在 x86_64 上正是用 readlink(89) 而不是 readlinkat。
+        //   readlinkat 分支早就处理了这两种情况，但**老式 readlink 没有**
+        //   —— x86_64 保留了这个无 dirfd 的老接口，而 musl 的 readlink() 走的
+        //   正是它（strace 实证：si_syscall=__NR_readlink）。
         if (nr == SYS_readlink && is_proc_self_exe(lp)) {
             int n = 0;
             while (g_guest_path[n] && n < (int)a2 - 1) n++;
             for (int i = 0; i < n; i++) ((char *)a1)[i] = g_guest_path[i];
             r[0] = (unsigned long long)n;
+            return;
+        }
+        if (nr == SYS_readlink && is_proc_self_fd(lp)) {
+            long rvf = raw6(SYS_readlinkat, -100, (long)lp,
+                            (long)a1, (long)a2, 0, 0);
+            if (rvf > 0) {
+                int n2 = host_to_guest((char *)a1, (int)rvf);
+                if (n2 >= 0) rvf = n2;
+            }
+            r[0] = (unsigned long long)rvf;
             return;
         }
         if (dev_passthrough(lp)) {
@@ -2180,6 +2334,9 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
                                             (long)a1, (long)a2, 0, 0);
             return;
         case SYS_readlink:
+            // /proc/self/exe 与 /proc/<pid>/exe 已在进入本 switch **之前**
+            // 就拦掉了（dev_passthrough 会把整个 /proc 透传走，所以那段必须
+            // 放在透传判断之前 —— 这里只剩普通路径的情况）。
             r[0] = (unsigned long long)raw6(SYS_readlinkat, lfd, (long)lbuf,
                                             (long)a1, (long)a2, 0, 0);
             return;
@@ -2211,8 +2368,10 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             r[0] = (unsigned long long)raw6(SYS_renameat, ofd, (long)ob,
                                             nfd, (long)nb, 0, 0);
         } else {
-            r[0] = (unsigned long long)raw6(SYS_linkat, ofd, (long)ob,
-                                            nfd, (long)nb, 0, 0);
+            long lr = raw6(SYS_linkat, ofd, (long)ob, nfd, (long)nb, 0, 0);
+            // app 域被 SELinux 禁掉 link → 复制兜底（见 ldr_copy_link 注释）
+            if (lr < 0 && ldr_link_denied(lr)) lr = ldr_copy_link(ofd, ob, nfd, nb);
+            r[0] = (unsigned long long)lr;
         }
         return;
     }
@@ -2710,6 +2869,33 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             r[0] = 0;
             return;
         }
+        // 非 SIGSYS 的 rt_sigaction：必须把 sa_mask 里的 SIGSYS 位抠掉。
+        //
+        // 为什么：seccomp 的 SIGSYS 要靠我们的 handler 接住再把控制权交回去。
+        // 任何程序只要在**自己的** handler 里屏蔽了 SIGSYS（JVM 就是典型 ——
+        // 它给 SIGSEGV/SIGBUS 装的 handler 带 `[ILL TRAP BUS FPE SEGV]` 掩码，
+        // 部分路径会把 SIGSYS 也带上），那之后每一次被 TRAP 的 syscall 都会
+        // 变成「信号投递不出去 → 内核按默认动作杀掉进程」：
+        //     --- SIGSYS {si_syscall=__NR_rt_sigprocmask} ---
+        //     +++ killed by SIGSYS +++
+        // 表现是 `Bad system call`，且**完全看不出与我们有关**。
+        //
+        // 修法与 rt_sigprocmask 那条一致：静默剔除这一位，guest 拿到 0
+        // 以为设置成功，实际永远屏蔽不住 SIGSYS。
+        {
+            // x86_64 kernel struct sigaction: handler(0) flags(8) restorer(16) mask(24)
+            unsigned long *sa = (unsigned long *)(uintptr_t)a1;
+            if (sa) {
+                unsigned long m = sa[3];
+                if (m & (1UL << (31 - 1))) {
+                    unsigned long cp[4];
+                    cp[0] = sa[0]; cp[1] = sa[1]; cp[2] = sa[2];
+                    cp[3] = m & ~(1UL << (31 - 1));
+                    r[0] = (unsigned long long)raw6(nr, a0, (long)cp, a2, a3, a4, a5);
+                    return;
+                }
+            }
+        }
         r[0] = (unsigned long long)raw6(nr, a0, a1, a2, a3, a4, a5);
         return;
     }
@@ -2860,11 +3046,13 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             if (bind_map(np, nh)) { nfd = -100; np = nh; }
             else { make_rel(nbuf, np); nfd = g_rootfs_fd; n_rel = 1; }
         }
-        r[0] = (unsigned long long)raw6(SYS_linkat, ofd,
-                                        o_rel ? (long)ob : (long)op,
-                                        nfd,
-                                        n_rel ? (long)nbuf : (long)np,
-                                        (long)a4, 0);
+        const char *use_op = o_rel ? ob : op;
+        const char *use_np = n_rel ? nbuf : np;
+        long lr = raw6(SYS_linkat, ofd, (long)use_op, nfd, (long)use_np, (long)a4, 0);
+        // ★Android app 域没有 link 权限（详见 ldr_copy_link）：dpkg 用它做
+        //   status/diversions 备份，被拒后整条 install 判失败。
+        if (lr < 0 && ldr_link_denied(lr)) lr = ldr_copy_link(ofd, use_op, nfd, use_np);
+        r[0] = (unsigned long long)lr;
         return;
     }
     // renameat(olddirfd, oldpath, newdirfd, newpath) / renameat2(..., flags)
@@ -3705,11 +3893,11 @@ long loader_preload(const char *gpath, char **gargv, char **genvp, int full) {
                 scopy_(g_env_store[g_env_count++], ev);
             }
             if (need_def_path)
-                scopy_(g_env_store[g_env_count++], "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+                scopy_(g_env_store[g_env_count++], "PATH=" DSH_DEFAULT_PATH);
             env_fill_defaults();
         }
         if (g_env_count == 0) {
-            scopy_(g_env_store[g_env_count++], "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+            scopy_(g_env_store[g_env_count++], "PATH=" DSH_DEFAULT_PATH);
             env_fill_defaults();
         }
         goto load_images;
@@ -3801,11 +3989,11 @@ long loader_preload(const char *gpath, char **gargv, char **genvp, int full) {
             scopy_(g_env_store[g_env_count++], ev);
         }
         if (need_def_path)
-            scopy_(g_env_store[g_env_count++], "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+            scopy_(g_env_store[g_env_count++], "PATH=" DSH_DEFAULT_PATH);
         env_fill_defaults();
     }
     if (g_env_count == 0) {
-        scopy_(g_env_store[g_env_count++], "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        scopy_(g_env_store[g_env_count++], "PATH=" DSH_DEFAULT_PATH);
         env_fill_defaults();
     }
 

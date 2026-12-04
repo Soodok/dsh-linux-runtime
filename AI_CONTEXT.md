@@ -312,3 +312,31 @@
 - `.gitignore` 新增 `/dist/*.apk`：分发包属于构建产物，不入库；`dist/SHA256SUMS.txt` 入库。`android/app/src/main/assets/rootfs/` 下的四个 rootfs 是 APK 运行时依赖，必须入库（单个最大约 30 MB）。
 - 工作树仍有本轮之前就存在的未提交改动（`LICENSE`/`NOTICE`/`README.md`/`CONTRIBUTING.md` 的 AGPL 换证、`src/dsh_alpine.c` 与 `build/*.so`、`bench/inputd.c`、`tools/*`），本轮未触碰、未提交。
 
+
+## 2026-12-04 深夜 · 真机安装与 `terminal_exec` 失效定位（未完成）
+
+### 本轮操作与事实
+
+- `dist/dsh-linux-runtime-0.1.21-debug.apk`（SHA-256 `A7E759C4…F2436B`）已用 `adb install -r` 装到 ARM64 真机 `PLZ110`（192.168.101.21:9000，Android 16 / SDK 36 / arm64-v8a），`dumpsys package` 报 `versionName=0.1.21 versionCode=22`。
+- 真机上静态快捷方式已注册：`dumpsys shortcut` 里能看到 `MCP 服务` / `桌面` / 终端三条，intent 为 `OPEN_MCP` 等三个 action。
+- 通知栏：真机 `appops POST_NOTIFICATION: allow`、`importance=DEFAULT`，通知按预期出现在通知列表（标题 `DSH Linux MCP`，副标题 `Localhost · 8765`，正文 `MCP listening on 127.0.0.1:8765`），点击标题能回到 MCP 对话框。
+- MCP endpoint 在真机可用：`adb forward tcp:18766 tcp:8765` 后 `initialize` 返回 `protocolVersion=2025-11-25`、`serverInfo.version=0.1.21`；`tools/list` 六个工具齐全；`runtime_info` 返回 `ABI arm64-v8a; installed: alpine, ubuntu`。
+
+### 已证实：命令能跑，但会失效
+
+- 首次调用成功（真机）：`terminal_exec` `/bin/sh -c "uname -m; echo phone-ok"` → `exit_code=0`，stdout `aarch64\nphone-ok`。随后还验证过：管道/重定向（`echo hello-mcp | tr a-z A-Z` → `HELLO-MCP`）、退出码透传（`exit 42` → `exit_code=42`）、stdout/stderr 分离（`err-line` 落在 `stderr` 字段）。
+- 之后同一台设备、同一进程里所有 `terminal_exec` 开始固定返回 `exit_code=5`，`stderr="LOADER: preload FAIL\n"`，stdout 为空；`/bin/busybox echo` 等静态 binary 同样失败。模拟器 `emulator-5554` 上也复现了相同现象。
+- 对照实验：用 `run-as app.dsh.runtime` 手动执行同一个 loader、同一个 rootfs（`libdsh_alpine.so <rootfs> /lib/ld-musl-*.so.1 /bin/sh -c 'echo ok'`）→ 打印 `ok`，rc=0；stdout 接管道也正常（`| cat` 输出 `piped-ok`）。说明 loader 本身和 rootfs 都没坏。
+- 对照实验：`env -i PATH=... loader ...` 会得到另一个错误 `env: exec <rootfs>: Permission denied`（rc=126），与 app 内的失败不同，说明 app 内失败不是"清空 env"导致的。
+- 交互式终端（PTY 路径，`forkpty` + `execve`，`dsh_pty.c` 里有 `close_inherited_fds()`）在同一进程里始终正常，用户能在终端里正常出提示符。失效的只有 `ProcessBuilder` 这条路径。
+
+### 推测（未验证）
+
+- 两条路径的关键差异：PTY 子进程在 `execve` 前会把 fd > 2 全部关闭（`close_inherited_fds()`），而 `McpTools.terminalExec` 走 `ProcessBuilder`，子进程继承 app 进程的全部 fd（实测 app 进程 269 个 fd：ashmem、eventfd、epoll、dmabuf、`.apk` 映射等）。
+- 因此怀疑 loader 在 fork 后的 `preload` 阶段被继承的 fd/映射干扰（loader 是固定基址 `0x2000000000` 的静态 ET_EXEC）。待验证的首选修法：在 `McpTools` 起子进程前按 PTY 的做法关闭继承 fd，或改用与 PTY 相同的 `forkpty`/`fork+closefds` 辅助。
+
+### 未验证 / 缺口
+
+- 上述推测未验证；本轮没有改代码（`McpTools` 未改动），也没有拿到 loader 内部的失败点（需要给 loader 加诊断输出或抓 `strace`）。
+- 真机上的桌面启动、LAN 模式、长稳测试均未做。
+

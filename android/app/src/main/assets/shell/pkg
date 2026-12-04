@@ -1,0 +1,140 @@
+#!/bin/sh
+# pkg - minimal Termux-compatible front-end for the DSH Linux runtime.
+#
+# Termux users expect `pkg install`, `pkg update`, `pkg search` and a one-line
+# mirror switch. This wrapper maps those onto apt (Ubuntu) or apk (Alpine) and
+# keeps the mirror presets, so nothing has to be typed twice.
+set -u
+
+usage() {
+    cat <<'EOF'
+pkg - DSH Linux package front-end
+
+  pkg install <name...>    install packages
+  pkg uninstall <name...>  remove packages
+  pkg update               refresh package lists
+  pkg upgrade              upgrade installed packages
+  pkg search <term>        search the repositories
+  pkg list-installed       list installed packages
+  pkg mirror [name]        show or switch mirrors
+                           presets: default tuna aliyun ustc
+EOF
+}
+
+detect() {
+    if [ -f /etc/apk/repositories ]; then echo alpine
+    elif [ -f /etc/apt/sources.list.d/ubuntu.sources ] || [ -f /etc/apt/sources.list ]; then echo ubuntu
+    else echo unknown
+    fi
+}
+
+DISTRO=$(detect)
+
+run_apt() {
+    DEBIAN_FRONTEND=noninteractive apt-get "$@"
+}
+
+# Rewrite the URIs in Ubuntu's deb822 sources file, keeping suites/components.
+ubuntu_mirror() {
+    file=/etc/apt/sources.list.d/ubuntu.sources
+    [ -f "$file" ] || file=/etc/apt/sources.list
+    [ -f "$file" ] || { echo "pkg: no apt sources file" >&2; return 1; }
+    case "$1" in
+        default) archive=http://archive.ubuntu.com/ubuntu/; security=http://security.ubuntu.com/ubuntu/ ;;
+        tuna)    archive=https://mirrors.tuna.tsinghua.edu.cn/ubuntu/; security=$archive ;;
+        aliyun)  archive=https://mirrors.aliyun.com/ubuntu/; security=$archive ;;
+        ustc)    archive=https://mirrors.ustc.edu.cn/ubuntu/; security=$archive ;;
+        *) echo "pkg: unknown mirror '$1'" >&2; return 1 ;;
+    esac
+    tmp="$file.pkg-new"
+    sed -e "s#^URIs: http://archive.ubuntu.com/ubuntu/#URIs: $archive#" \
+        -e "s#^URIs: http://security.ubuntu.com/ubuntu/#URIs: $security#" \
+        -e "s#^URIs: https://[^ ]*/ubuntu/#URIs: $archive#" \
+        "$file" > "$tmp" && mv "$tmp" "$file"
+    echo "pkg: ubuntu mirror -> $1 ($archive)"
+}
+
+alpine_mirror() {
+    file=/etc/apk/repositories
+    [ -f "$file" ] || { echo "pkg: no apk repositories file" >&2; return 1; }
+    case "$1" in
+        default) base=https://dl-cdn.alpinelinux.org/alpine/ ;;
+        tuna)    base=https://mirrors.tuna.tsinghua.edu.cn/alpine/ ;;
+        aliyun)  base=https://mirrors.aliyun.com/alpine/ ;;
+        ustc)    base=https://mirrors.ustc.edu.cn/alpine/ ;;
+        *) echo "pkg: unknown mirror '$1'" >&2; return 1 ;;
+    esac
+    tmp="$file.pkg-new"
+    sed -e "s#^https\?://[^ ]*/alpine/#$base#" "$file" > "$tmp" && mv "$tmp" "$file"
+    echo "pkg: alpine mirror -> $1 ($base)"
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+    install|add|i)
+        [ $# -gt 0 ] || { echo "pkg: install needs at least one package" >&2; exit 1; }
+        case "$DISTRO" in
+            ubuntu) run_apt install -y "$@" ;;
+            alpine) apk add --no-progress "$@" ;;
+            *) echo "pkg: unsupported rootfs" >&2; exit 1 ;;
+        esac
+        ;;
+    uninstall|remove|rm|del)
+        [ $# -gt 0 ] || { echo "pkg: uninstall needs at least one package" >&2; exit 1; }
+        case "$DISTRO" in
+            ubuntu) run_apt remove -y "$@" ;;
+            alpine) apk del "$@" ;;
+            *) echo "pkg: unsupported rootfs" >&2; exit 1 ;;
+        esac
+        ;;
+    update)
+        case "$DISTRO" in
+            ubuntu) run_apt update ;;
+            alpine) apk update ;;
+            *) echo "pkg: unsupported rootfs" >&2; exit 1 ;;
+        esac
+        ;;
+    upgrade|full-upgrade)
+        case "$DISTRO" in
+            ubuntu) run_apt update && run_apt upgrade -y ;;
+            alpine) apk update && apk upgrade ;;
+            *) echo "pkg: unsupported rootfs" >&2; exit 1 ;;
+        esac
+        ;;
+    search)
+        [ $# -gt 0 ] || { echo "pkg: search needs a term" >&2; exit 1; }
+        case "$DISTRO" in
+            ubuntu) apt-cache search "$@" ;;
+            alpine) apk search "$@" ;;
+            *) echo "pkg: unsupported rootfs" >&2; exit 1 ;;
+        esac
+        ;;
+    list-installed|list)
+        case "$DISTRO" in
+            ubuntu) dpkg-query -W -f='${Package}\t${Version}\n' ;;
+            alpine) apk info ;;
+            *) echo "pkg: unsupported rootfs" >&2; exit 1 ;;
+        esac
+        ;;
+    mirror)
+        name=${1:-}
+        if [ -z "$name" ]; then
+            echo "distro: $DISTRO"
+            case "$DISTRO" in
+                ubuntu) grep -h '^URIs:' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null ;;
+                alpine) cat /etc/apk/repositories 2>/dev/null ;;
+            esac
+            echo "presets: default tuna aliyun ustc"
+            exit 0
+        fi
+        case "$DISTRO" in
+            ubuntu) ubuntu_mirror "$name" ;;
+            alpine) alpine_mirror "$name" ;;
+            *) echo "pkg: unsupported rootfs" >&2; exit 1 ;;
+        esac
+        ;;
+    help|-h|--help|"") usage ;;
+    *) echo "pkg: unknown command '$cmd'" >&2; usage; exit 1 ;;
+esac

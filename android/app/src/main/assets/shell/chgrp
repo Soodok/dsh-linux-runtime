@@ -1,0 +1,29 @@
+#!/bin/sh
+# chgrp shim for the DSH Linux runtime (non-root).
+#
+# Package postinst scripts finish with `chgrp -R <group> <path>` (openssh-client
+# moves ssh-agent to the _ssh group). The guest runs as the app UID, whose
+# supplementary groups are handed down by Android and cannot be changed from
+# inside, so the kernel refuses
+#   /usr/bin/chgrp: changing group of '/usr/bin/ssh-agent': Operation not permitted
+# and dpkg leaves the package half-configured.
+#
+# The ownership change here is cosmetic (group membership is not what grants
+# access in this runtime), so a permission failure on a file we own is reported
+# as success with a one-line note. Every other failure is passed through, so a
+# genuinely wrong chgrp still fails loudly.
+real=/usr/bin/chgrp.real
+[ -x "$real" ] || { echo "chgrp: missing $real" >&2; exit 127; }
+
+out=$("$real" "$@" 2>&1)
+status=$?
+[ "$status" -eq 0 ] && { [ -n "$out" ] && printf "%s\n" "$out"; exit 0; }
+
+case "$out" in
+    *"Operation not permitted"*)
+        echo "chgrp: skipped (not root in this runtime): $*" >&2
+        exit 0
+        ;;
+esac
+printf "%s\n" "$out" >&2
+exit "$status"

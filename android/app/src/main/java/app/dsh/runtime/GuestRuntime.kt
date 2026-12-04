@@ -7,16 +7,38 @@ import kotlin.concurrent.thread
 
 class GuestRuntime(context: Context, val store: RootfsStore) : AutoCloseable {
     private val dns = GuestDns()
+    private val appContext = context.applicationContext
     val executable = File(context.applicationInfo.nativeLibraryDir, "libdsh_alpine.so").absolutePath
 
     fun home(distro: Distro): File = File(store.root(distro), "root")
 
     fun display(distro: Distro): String = if (distro == Distro.ALPINE) ":621" else ":622"
 
+    // ★共享存储（v0.1.22）。Termux 里 ~/storage/shared 就是 /sdcard；这里没有
+    // root，也无法读整个 /storage/emulated/0（scoped storage，app 域直接 EACCES），
+    // 但 Android 一定允许应用访问自己的外置目录，于是把 guest 的 /sdcard 绑到
+    // 那里：用户能在文件管理器里看到 android/data/<pkg>/files，内容互通。
+    private fun externalFiles(): File? =
+        appContext.getExternalFilesDir(null)?.also { if (!it.isDirectory) it.mkdirs() }
+
+    fun binds(distro: Distro): List<String> = buildList {
+        externalFiles()?.let { dir ->
+            add("/sdcard:" + dir.absolutePath)
+            add("/root/storage:" + dir.absolutePath)
+        }
+    }
+
     fun args(distro: Distro, command: String, arguments: List<String>): List<String> =
-        listOf(
-            store.root(distro).absolutePath, distro.interpreter(store.abi), command,
-        ) + arguments
+        buildList {
+            for (bind in binds(distro)) {
+                add("-m")
+                add(bind)
+            }
+            add(store.root(distro).absolutePath)
+            add(distro.interpreter(store.abi))
+            add(command)
+            addAll(arguments)
+        }
 
     fun env(distro: Distro, extra: Map<String, String> = emptyMap()): Map<String, String> =
         mapOf(
@@ -25,6 +47,7 @@ class GuestRuntime(context: Context, val store: RootfsStore) : AutoCloseable {
             "TMPDIR" to "/tmp", "TERM" to "xterm-256color", "LANG" to "C.UTF-8",
             "DSH_DNS_PORT" to dns.port.toString(), "DISPLAY" to display(distro),
             "XAUTHORITY" to "/root/.dsh-desktop/Xauthority",
+            "DSH_BRIDGE_DIR" to BRIDGE_DIR,
         ) + extra
 
     fun start(
@@ -35,6 +58,8 @@ class GuestRuntime(context: Context, val store: RootfsStore) : AutoCloseable {
         log: File? = null,
         mergeError: Boolean = true,
     ): Process {
+        store.ensureIdentity(distro)
+        store.ensureHelpers(distro, appContext.assets)
         val builder = ProcessBuilder(listOf(executable) + args(distro, command, arguments))
             .directory(home(distro))
             .redirectErrorStream(mergeError || log != null)
@@ -68,4 +93,11 @@ class GuestRuntime(context: Context, val store: RootfsStore) : AutoCloseable {
     }
 
     override fun close() = dns.close()
+
+    companion object {
+        // Inside the guest; the app reads and answers requests from here.
+        const val BRIDGE_DIR = "/var/lib/dsh/bridge"
+        const val HELPER_DIR = "/usr/local/bin"
+        val HELPERS = listOf("pkg", "dsh-exec")
+    }
 }

@@ -392,3 +392,75 @@
   息屏），按团队规则**停手不再操作该设备**，因此最终包的手机端复跑留作待办。
 - 未验证：最终 APK 在真机上的命令复跑（仅差一次重装后的复测）；桌面启动与局域网真机互访。
 
+
+## 第一百六十二章 · 2026-12-05 · 0.1.22：Ubuntu 真正可用 + Termux 能力补齐
+
+用户反馈原话：「你这个完全不行，很多地方都没有仿 termux，而且乌班图基本都用不了」。
+本轮把这两件事当成两条独立缺陷分别定位，全部在模拟器（emulator-5554 / Android16 x86_64）实测。
+
+### 1. 「Ubuntu 基本用不了」的根因：绝对软链接被写到宿主根
+
+不是 `_apt`、不是 dpkg、也不是权限，而是**软链接目标的绝对路径**。
+
+- apt 安装时把每个 deb **软链接**进 `/tmp/apt-dpkg-install-XXXX/<n>-<name>.deb`，
+  再让 dpkg `--recursive` 处理。内核解析该链接时按**宿主根**去找
+  `/var/cache/apt/archives/...` —— rootfs 之外根本没有这个路径，于是：
+  `dpkg: error: cannot stat pathname '/tmp/apt-dpkg-install-XXXX/0-....deb': No such file or directory`
+  → 任何包都装不上。这才是「Ubuntu 什么也做不了」的直接原因。
+- **单变量对照**（同机、同 app、同目录、同 deb、同 dpkg 命令，只改目标写法）：
+  - 目标绝对：`head /tmp/simabs/0-abs.deb` → ENOENT；`dpkg --unpack` → cannot stat
+  - 目标相对：`head /tmp/simrel/0-rel.deb` → 读出 `21 3c 61 72`（`!<ar`）；`dpkg --unpack` 成功
+- 修法（`src/dsh_alpine.c`）：新增 `ldr_rel_target()`，建链时若目标是绝对路径，
+  按「链接所在目录」换算成相对路径再写进 inode；接在 `SYS_symlink` 与 `SYS_symlinkat` 两处。
+  仅当链接与目标都不落在 bind 挂载点/伪文件系统时才改写（否则基准目录会算错）。
+  与 `RootfsStore.symlinkTarget()` 解包时的相对化策略一致——那是同一个问题的两半。
+- **踩到的坑（已修）**：`symlinkat` 的 target 在 `a0`，不是 `a1`；第一版用 a1（dirfd=-100）
+  当地址解引用，`ln -s` 立刻 SIGSEGV（logcat: `segfault at ffffff9c ... in libdsh_alpine.so`）。
+
+### 2. 「I have no name!」与 groups 报错：passwd/group 缺应用 UID
+
+- 现象：切 Ubuntu 后提示符 `I have no name!@localhost:~$`，开屏刷 5 条
+  `/usr/bin/groups: cannot find name for group ID 10218/3003/9997/20218/50218`，
+  `whoami` 报 `cannot find name for user ID 10218`。
+- 原因：guest 以 Android 应用 UID 运行，rootfs 的 passwd 里只有 root 与系统账号。
+- 修法：`RootfsStore.writeIdentity()` 往 `/etc/passwd`、`/etc/group` **追加**当前 uid/gid 条目
+  （放末尾，root 仍是第一条；已存在同 uid 则跳过）。已装好的 rootfs 由
+  `ensureIdentity()` 在每次启动补一次（每 distro 每进程一次）。
+  JVM 测试注入 uid（`uid = { 10218 }`），因为 `android.os.Process.myUid()` 在单测里未 mock。
+- 实测：提示符变 `dsh@localhost:~$`，`id` → `uid=10218(dsh) gid=10218(android_10218) groups=...`，
+  开屏 5 条报错全部消失。
+
+### 3. Termux 仿制能力（新增）
+
+| 能力 | 实现 | 实测 |
+|---|---|---|
+| `pkg` 前端 | `assets/shell/pkg`，自动识别 apt/apk；install/uninstall/update/upgrade/search/list-installed/mirror | Ubuntu 装 htop（`htop --version` → 3.3.0）；Alpine 装 nano（`/usr/bin/nano`） |
+| 国内镜像一键换 | `pkg mirror [default\|tuna\|aliyun\|ustc]`，改 deb822 `URIs:` 或 apk repositories；菜单亦有入口 | tuna → `https://mirrors.tuna.tsinghua.edu.cn/ubuntu/`；restore 回 archive.ubuntu.com 均验证 |
+| `dsh-exec` 手机桥 | 请求文件 + `resp.<id>`，App 侧 `GuestBridge` 400ms 轮询；toast / clipboard get,set / vibrate / notify / open | `dsh-exec clipboard get` 回读 `bridge-check`；toast 与 vibrate 已发出 |
+| `/sdcard` 共享存储 | `GuestRuntime.binds()` 把 `/sdcard`、`/root/storage` 绑到 `getExternalFilesDir()` | `echo hello > /sdcard/probe.txt && cat` 回读 hello |
+| wakelock | 终端打开时 `PARTIAL_WAKE_LOCK`（30 分钟上限），onStop 释放 / onStart 重取 | `dumpsys power` 中 ACQ/REL 成对，切后台释放、回前台重取 |
+| 装包兼容 shim | `adduser`/`addgroup`/`chgrp` 替换 `/usr/sbin`、`/usr/bin` 原件（原程序留 `.real`） | `openssh-client` 从半配置装到 `ii` |
+
+**为什么 shim 放 `/usr/sbin` 而不是 `/usr/local/bin`**：dpkg 跑 postinst 时把 PATH 重置成
+`/usr/sbin:/usr/bin:/sbin:/bin`，`/usr/local/bin` 的 shim 根本不会被找到（第一版实测仍报
+`Only root may add a user or group`）。另外 `/usr/sbin/addgroup` 在 Ubuntu 上是指向 adduser 的**软链接**，
+备份时必须用 `Files.exists(..., NOFOLLOW_LINKS)` 判断并整体移走。
+
+**已知残留**：`chgrp` 被拒时降级为「跳过 + 一行提示」，`openssh-client` 的 `ssh-agent` 属组仍是原值；
+功能不受影响（该运行时里组权限不参与鉴权），但严格来说不是「完全等价的 root 行为」。
+
+### 4. 门禁与产物
+
+- `tests=36 failures=0 errors=0 skipped=2`（新增 `prepareAddsEntryForTheAppUidExactlyOnce`）；
+  `MainActivityCompactModeTest` / `TerminalPaneToolbarTest` / `ApkContentsTest` 全过；`git diff --check` 干净。
+- `dist/dsh-linux-runtime-0.1.22-debug.apk`（72478066 字节），哈希见 `dist/SHA256SUMS.txt`，`sha256sum -c` 通过。
+- loader：`tools/test_mobile_loader.py` 两架构通过；`verify_bpf_semantics.py` 在 x86_64 上报 89 条
+  「语义错误」，但 **HEAD 版本（161 指令）同样是 89 条**，属既存基线，本轮未触碰 BPF 过滤表。
+
+### 5. 未验证 / 待办
+
+- 真机（PLZ110）未跑本轮包：用户当时在用手机，按规则未占用；软链接与身份两条都是架构无关的路径逻辑，
+  但仍应视为「模拟器已验证、真机未验证」。
+- `dsh-exec open` 未验证（会拉起外部应用、打断自动化）。
+- 桌面（Linux desktop）本轮未回归。
+- Termux 仍缺：常驻 `sshd`、`termux-api` 全字段、`~/storage` 多目录映射、`do-release-upgrade`。

@@ -34,6 +34,8 @@ class MainActivity : Activity() {
     private lateinit var store: RootfsStore
     private lateinit var runtime: GuestRuntime
     private lateinit var mcpStore: McpStateStore
+    private lateinit var bridge: GuestBridge
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
     private lateinit var terminal: TerminalPane
     private lateinit var desktopView: DesktopPane
     private lateinit var status: TextView
@@ -63,6 +65,17 @@ class MainActivity : Activity() {
     private var failure: String? = null
     private val progressTime = AtomicLong()
 
+    override fun onStop() {
+        // Backgrounded: stop pinning the CPU. onStart re-acquires if the shell is up.
+        releaseWakeLock()
+        super.onStop()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (terminalOpen) acquireWakeLock()
+    }
+
     override fun onResume() {
         super.onResume()
         mcpDialog?.let { if (it.isShowing) mcpRefresh?.invoke() }
@@ -74,8 +87,10 @@ class MainActivity : Activity() {
         store = RootfsStore(this)
         runtime = GuestRuntime(this, store)
         mcpStore = McpStateStore(this)
+        bridge = GuestBridge(this, store).also { it.start() }
         val saved = getPreferences(MODE_PRIVATE).getString("distro", Distro.ALPINE.name)
         distro = Distro.entries.firstOrNull { it.name == saved } ?: Distro.ALPINE
+        bridge.track(distro)
         setContentView(workspace())
         bootstrap()
         handleShortcut(intent)
@@ -308,7 +323,9 @@ class MainActivity : Activity() {
             menu.add(0, MENU_ALPINE, 1, "Alpine terminal")
             menu.add(0, MENU_UBUNTU, 2, "Ubuntu terminal")
             menu.add(0, MENU_DESKTOP, 3, "Linux desktop")
-            menu.add(0, MENU_ABOUT, 4, "About")
+            menu.add(0, MENU_MIRROR, 4, "Package mirror")
+            menu.add(0, MENU_STORAGE, 6, "Shared storage")
+            menu.add(0, MENU_ABOUT, 5, "About")
             menu.add(0, MENU_CLOSE, 5, "Close terminal")
             setOnMenuItemClickListener { item ->
                 when (item.itemId) {
@@ -316,6 +333,8 @@ class MainActivity : Activity() {
                     MENU_ALPINE -> switchDistro(Distro.ALPINE)
                     MENU_UBUNTU -> switchDistro(Distro.UBUNTU)
                     MENU_DESKTOP -> openDesktop()
+                    MENU_MIRROR -> showMirrorDialog()
+                    MENU_STORAGE -> requestAllFilesAccess()
                     MENU_ABOUT -> showAbout()
                     MENU_CLOSE -> closeSession()
                 }
@@ -512,6 +531,7 @@ class MainActivity : Activity() {
         stopDesktop()
         showingDesktop = false
         distro = choice
+        bridge.track(distro)
         getPreferences(MODE_PRIVATE).edit().putString("distro", distro.name).apply()
         failure = null
         setState("")
@@ -589,7 +609,12 @@ class MainActivity : Activity() {
 
     private fun openTerminal() {
         failure = null
+        acquireWakeLock()
         runCatching {
+            // TerminalPane starts the loader itself, so the two helpers (pkg /
+            // dsh-exec) and the bridge directory have to be prepared here.
+            store.ensureIdentity(distro)
+            store.ensureHelpers(distro, assets)
             val shell = if (File(store.root(distro), "bin/bash").canExecute()) "/bin/bash" else "/bin/sh"
             val env = runtime.env(distro).map { (key, value) -> "$key=$value" }.toTypedArray()
             terminal.visibility = View.VISIBLE
@@ -631,6 +656,57 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    // ★镜像源切换（v0.1.22）：国内直连 archive.ubuntu.com 常年 20KB/s，
+    // 一个 curl 要等几十秒。这里给出四个预设，落到 guest 里改 sources，
+    // 与 Termux 的 `termux-change-repo` 是同一个诉求。
+    private fun showMirrorDialog() {
+        val presets = listOf(
+            "default" to "Official (archive.ubuntu.com)",
+            "tuna" to "Tsinghua TUNA",
+            "aliyun" to "Aliyun",
+            "ustc" to "USTC",
+        )
+        val labels = presets.map { it.second }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Package mirror · ${distro.label}")
+            .setItems(labels) { _, index ->
+                val name = presets[index].first
+                worker.execute {
+                    val result = runCatching {
+                        runtime.run(distro, "/bin/sh", listOf("-c", "pkg mirror " + name), {})
+                    }
+                    runOnUiThread {
+                        val message = result.exceptionOrNull()?.message ?: "mirror switch failed"
+                        setState(if (result.isSuccess) "Mirror set to " + name else message)
+                    }
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    // ★共享存储（v0.1.22）。/sdcard 默认绑到应用自己的外置目录（无需权限、
+    // 一定能读写）；想直接读相册/下载目录那类文件，需要用户在系统设置里给
+    // 「所有文件访问」。这里只做入口，不替用户决定。
+    private fun requestAllFilesAccess() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) {
+            setState("Shared storage is available at /sdcard")
+            return
+        }
+        if (android.os.Environment.isExternalStorageManager()) {
+            setState("All files access already granted")
+            return
+        }
+        runCatching {
+            startActivity(
+                android.content.Intent(
+                    android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    android.net.Uri.parse("package:" + packageName),
+                ),
+            )
+        }.onFailure { setState("Cannot open storage settings") }
+    }
+
     private fun showAbout() {
         val text = assets.open("licenses/AGPL-3.0.txt").bufferedReader().use { it.readText() }
         val body = TextView(this).apply {
@@ -654,7 +730,30 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // ★Termux 式 wakelock：终端/桌面在前台时让 CPU 保持醒着。
+    // 没有它，长任务（apt install、编译、下载）一黑屏就被 Doze 掐断，
+    // 用户看到的是「装到一半没了」。超时上限保证异常退出时也会自己松手。
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        // Drop any previous object first: replacing the field without releasing
+        // leaks a held lock per terminal reopen (observed twice on the emulator).
+        releaseWakeLock()
+        val manager = getSystemService(android.os.PowerManager::class.java) ?: return
+        wakeLock = manager.newWakeLock(
+            android.os.PowerManager.PARTIAL_WAKE_LOCK, "dsh:terminal",
+        ).apply {
+            setReferenceCounted(false)
+            runCatching { acquire(30 * 60 * 1000L) }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { runCatching { if (it.isHeld) it.release() } }
+        wakeLock = null
+    }
+
     private fun stopTerminal() {
+        releaseWakeLock()
         terminalOpen = false
         terminal.stop()
         hideKeyboard()
@@ -791,6 +890,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        bridge.close()
         stopTerminal()
         terminal.destroy()
         stopDesktop()
@@ -806,6 +906,8 @@ class MainActivity : Activity() {
         private const val MENU_ABOUT = 4
         private const val MENU_CLOSE = 5
         private const val MENU_MCP = 6
+        private const val MENU_MIRROR = 7
+        private const val MENU_STORAGE = 8
         private const val REQUEST_NOTIFICATIONS = 101
         private const val ACTION_OPEN_MCP = "app.dsh.runtime.action.OPEN_MCP"
         private const val ACTION_OPEN_TERMINAL = "app.dsh.runtime.action.OPEN_TERMINAL"

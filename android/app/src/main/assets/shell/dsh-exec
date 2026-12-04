@@ -1,0 +1,87 @@
+#!/bin/sh
+# dsh-exec - phone integration for the DSH Linux runtime.
+#
+# Termux exposes phone features through termux-api helpers. This is the same
+# idea with no extra binaries: a request file is dropped into $DSH_BRIDGE_DIR,
+# the app picks it up and answers with resp.<id>, so only /bin/sh is required.
+#
+#   dsh-exec toast "hello"        show a toast
+#   dsh-exec clipboard get        print the clipboard
+#   dsh-exec clipboard set TEXT   replace the clipboard
+#   dsh-exec vibrate [ms]         vibrate briefly
+#   dsh-exec notify TITLE BODY    post a notification
+#   dsh-exec open URL             open with the system handler
+set -u
+
+usage() {
+    cat <<'EOF'
+dsh-exec - phone integration for the DSH Linux runtime
+
+  dsh-exec toast <text>          show a toast
+  dsh-exec clipboard get         print the clipboard
+  dsh-exec clipboard set <text>  replace the clipboard
+  dsh-exec vibrate [ms]          vibrate briefly
+  dsh-exec notify <title> <body> post a notification
+  dsh-exec open <url>            open with the system handler
+EOF
+}
+
+dir=${DSH_BRIDGE_DIR:-}
+if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+    echo "dsh-exec: DSH_BRIDGE_DIR is unset; run this inside the app terminal" >&2
+    exit 2
+fi
+
+call() {
+    verb=$1; shift
+    id="$$-$(date +%s)"
+    req="$dir/req.$id"
+    resp="$dir/resp.$id"
+    printf "%s\t%s\n" "$verb" "$*" > "$req" || { echo "dsh-exec: cannot write $req" >&2; exit 3; }
+    i=0
+    while [ ! -f "$resp" ]; do
+        i=$((i + 1))
+        if [ "$i" -gt 100 ]; then
+            rm -f "$req"
+            echo "dsh-exec: no reply from the app" >&2
+            exit 4
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    line=$(head -n 1 "$resp")
+    rm -f "$resp"
+    case "$line" in
+        OK*)  printf "%s" "$(printf "%s" "$line" | cut -c4-)" ;;
+        *)    echo "dsh-exec: ${line#ERR }" >&2; exit 5 ;;
+    esac
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+    toast)
+        [ $# -gt 0 ] || { echo "dsh-exec: toast needs text" >&2; exit 1; }
+        call toast "$*"
+        ;;
+    clipboard)
+        sub=${1:-get}; [ $# -gt 0 ] && shift
+        case "$sub" in
+            get) call clipboard-get ;;
+            set) [ $# -gt 0 ] || { echo "dsh-exec: clipboard set needs text" >&2; exit 1; }; call clipboard-set "$*" ;;
+            *) echo "dsh-exec: clipboard needs get or set" >&2; exit 1 ;;
+        esac
+        ;;
+    vibrate) call vibrate "${1:-80}" ;;
+    notify)
+        [ $# -gt 0 ] || { echo "dsh-exec: notify needs a title" >&2; exit 1; }
+        title=$1; shift
+        call notify "$title" "$*"
+        ;;
+    open)
+        [ $# -gt 0 ] || { echo "dsh-exec: open needs a target" >&2; exit 1; }
+        call open "$1"
+        ;;
+    help|-h|--help|"") usage ;;
+    *) echo "dsh-exec: unknown command '$cmd'" >&2; usage; exit 1 ;;
+esac

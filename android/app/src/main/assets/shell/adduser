@@ -1,0 +1,57 @@
+#!/bin/sh
+# adduser shim: `adduser --system` for the same reason as addgroup.
+#
+# A system user gets no home directory and a nologin shell here, which is
+# what the postinst scripts expect; anything else is handed to the real tool.
+real=/usr/sbin/adduser.real
+[ -x "$real" ] || real=/usr/local/bin/adduser
+saved=$*
+
+system=0
+name=
+group=
+home=
+shell=
+quiet=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --system|-r) system=1 ;;
+        --quiet|-q) quiet=1 ;;
+        --group|-g) group=1 ;;
+        --disabled-password|--disabled-login|--no-create-home|--force-badname) ;;
+        --home) shift; home=$1 ;;
+        --shell) shift; shell=$1 ;;
+        --*) ;;
+        *) name=$1 ;;
+    esac
+    shift
+done
+
+if [ "$system" != 1 ] || [ -z "$name" ]; then
+    # shellcheck disable=SC2086
+    exec "$real" $saved || { echo "adduser: system users only in this runtime" >&2; exit 1; }
+fi
+
+if grep -q "^$name:" /etc/passwd 2>/dev/null; then
+    [ -n "$quiet" ] || echo "adduser: user '$name' already exists"
+    exit 0
+fi
+
+uid=900
+while awk -F: -v u="$uid" '$3 >= 900 && $3 < 1000 && $3 == u {f=1} END {exit !f}' /etc/passwd 2>/dev/null; do
+    uid=$((uid + 1))
+    [ $uid -lt 1000 ] || break
+done
+
+if [ "$group" = 1 ]; then
+    grep -q "^$name:" /etc/group 2>/dev/null || printf "%s:x:%s:\n" "$name" "$uid" >> /etc/group
+    gid=$uid
+else
+    gid=65534
+fi
+
+[ -n "$home" ] || home="/nonexistent"
+[ -n "$shell" ] || shell="/usr/sbin/nologin"
+printf "%s:x:%s:%s:%s:%s:%s\n" "$name" "$uid" "$gid" "$name" "$home" "$shell" >> /etc/passwd || { echo "adduser: cannot update /etc/passwd" >&2; exit 1; }
+[ -n "$quiet" ] || echo "Adding system user '$name' (UID $uid) ..."
+exit 0

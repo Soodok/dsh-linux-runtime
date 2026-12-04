@@ -1,0 +1,53 @@
+#!/bin/sh
+# addgroup shim for the DSH Linux runtime (non-root).
+#
+# Ubuntu postinst scripts create system users (`addgroup --system _ssh`).
+# The guest runs as the app UID, so the real addgroup refuses with
+#   fatal: Only root may add a user or group to the system.
+# and dpkg leaves the package half-configured, which then blocks the next
+# install with a dependency error. The rootfs belongs to the app anyway, so
+# appending the group ourselves is exactly what root would have done.
+#
+# Only `--system` style calls are handled; interactive/user calls are passed
+# to the real tool so the normal failure (and message) stays visible.
+real=/usr/sbin/addgroup.real
+[ -x "$real" ] || real=/usr/local/bin/addgroup
+saved=$*
+
+system=0
+name=
+gid=
+quiet=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --system|-r) system=1 ;;
+        --quiet|-q) quiet=1 ;;
+        --force-badname) ;;
+        --gid|-g) shift; gid=$1 ;;
+        --*) ;;
+        *) name=$1 ;;
+    esac
+    shift
+done
+
+if [ "$system" != 1 ] || [ -z "$name" ]; then
+    # shellcheck disable=SC2086
+    exec "$real" $saved || { echo "addgroup: system groups only in this runtime" >&2; exit 1; }
+fi
+
+if grep -q "^$name:" /etc/group 2>/dev/null; then
+    [ -n "$quiet" ] || echo "addgroup: group '$name' already exists"
+    exit 0
+fi
+
+if [ -z "$gid" ]; then
+    gid=900
+    while awk -F: -v g="$gid" '$3 >= 900 && $3 < 1000 && $3 == g {f=1} END {exit !f}' /etc/group 2>/dev/null; do
+        gid=$((gid + 1))
+        [ $gid -lt 1000 ] || break
+    done
+fi
+
+printf "%s:x:%s:\n" "$name" "$gid" >> /etc/group || { echo "addgroup: cannot update /etc/group" >&2; exit 1; }
+[ -n "$quiet" ] || echo "Adding group '$name' (GID $gid) ..."
+exit 0

@@ -25,6 +25,23 @@ class RootfsStoreTest {
     @get:Rule
     val temporary = TemporaryFolder()
 
+@Test
+    fun prepareAddsEntryForTheAppUidExactlyOnce() {
+        val dir = temporary.newFolder("prepare").toPath()
+        Files.createDirectory(dir.resolve("etc"))
+        Files.write(dir.resolve("etc/passwd"), "root:x:0:0:root:/root:/bin/bash\n".toByteArray())
+        val modes = mutableMapOf<Path, Int>()
+        val uid = "10218"
+
+        writeIdentity(dir, modes, uid)
+        writeIdentity(dir, modes, uid)
+
+        val lines = Files.readAllLines(dir.resolve("etc/passwd"))
+        assertEquals("root must stay first", "root", lines.first().substringBefore(':'))
+        assertEquals("exactly one entry for the app uid", 1, lines.count { it.split(':').getOrNull(2) == uid })
+        assertTrue("rootfs entry must exist", Files.isRegularFile(dir.resolve("etc/group")))
+    }
+
     @Test
     fun interpreterMatchesBothAbis() {
         assertEquals("/lib/ld-musl-aarch64.so.1", Distro.ALPINE.interpreter("arm64-v8a"))
@@ -120,6 +137,7 @@ class RootfsStoreTest {
                 Files.write(destination, payload)
             },
             chmod = { path, mode -> modes[path.fileName.toString()] = mode },
+            uid = { 10218 },
         )
 
         rejects { store.install(distro) {} }
@@ -173,6 +191,7 @@ class RootfsStoreTest {
                 assertEquals("rootfs/alpine.tar", path)
                 ByteArrayInputStream(archive)
             },
+            uid = { 10218 },
             fetch = { _, _ ->
                 networkCalls++
                 throw AssertionError("bundled rootfs must not use the network")

@@ -1,62 +1,26 @@
-// dsh-alpine —— Android 免 root 跑完整 Linux 用户态的 seccomp 加载器
+// dsh-alpine - Android 免 root 跑完整 Linux 用户态的 seccomp 加载器
 //
-// ============================================================================
-// 版权与许可（专有）
-// ============================================================================
+// Copyright (C) 2026 Soodok
+// SPDX-License-Identifier: AGPL-3.0-only
 //
-// Copyright (c) 2026 Soodok. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-Proprietary
+// This program is free software: you can redistribute it and/or modify it under
+// the terms of the GNU Affero General Public License as published by the Free
+// Software Foundation, either version 3 of the License, or (at your option) any
+// later version.
 //
-// 本文件是**专有实现**，不适用 DSH Mobile 仓库根的 MIT 许可 —— MIT 只覆盖
-// 该仓库的其余部分。许可的法律正本与完整条款见：
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+// FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+// details.
 //
-//   https://github.com/Soodok/dsh-linux-runtime/blob/main/LICENSE
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-// 简述（以 LICENSE 全文为准；本段仅为阅读便利，不构成额外授权）：
+// 本软件不是安全沙箱。运行器采用单进程设计，guest 程序可能触及 Android
+// 应用权限范围内的宿主资源。完整许可证见仓库根目录 LICENSE。
 //
-//   允许，无需付费或签约：
-//     · 阅读、研究本文件；
-//     · 在 issue / PR / 文章 / 论文中引用**有限片段**讨论，须注明来源；
-//     · 用未修改副本自行编译，用于个人非商业用途或采购前评估；
-//     · 复现并发布基准数据，须注明来源，不得归因于其他实现。
-//
-//   禁止（除 LICENSE 第 2 条封闭清单外的一切使用）：
-//     · 复制 / 镜像 / 存储实质部分；
-//     · 修改、改编、翻译（仅为你自用而做的本地改动除外）；
-//     · 分发、再分发、上架任何包仓库或应用商店；
-//     · 并入其他产品、服务、SDK、操作系统或容器运行时；
-//     · 以服务形式向第三方提供其功能；
-//     · 用作任何 AI 系统的训练 / 微调 / 评测数据；
-//     · 开发竞争产品，或提取其设计决策用于独立重新实现；
-//     · 移除或更改本段声明；
-//     · 转让、再许可你的权利。
-//
-//   商业使用（含企业内部生产性使用）须另行取得书面许可。
-//
-// 本软件**不是安全沙箱**：单进程设计，目标是性能与兼容性，而非隔离不可信代码。
-//
-// ----------------------------------------------------------------------------
-// 为什么单独立许可
-// ----------------------------------------------------------------------------
-//
-// 这一份是整条「免 root 容器」链路里唯一有技术密度的实现（seccomp 双向端口
-// 改写、手写 ELF loader + self-reexec、bionic 侧进程级桥、宿主路径透传）。
-// 其余部分（Kotlin 界面、rootfs 准备、探针脚本）保持 MIT 以便协作。
-//
-// ----------------------------------------------------------------------------
-// GPL 红线（改本文件前必读）
-// ----------------------------------------------------------------------------
-//
-// 本文件为从零手写的独立实现，**不含** TAWC / tawcroot / PRoot / QEMU / LXC /
-// Termux 补丁的任何代码。
-//
-// 仅阅读了 TAWC 的公开文档以理解设计约束（例如「静态链接 + 固定基址让 IP 白名单
-// 跨 re-exec 生效」这类前提）。TAWC 整体是 GPL-3.0 —— 一旦从中复制任何代码，
-// 本文件会被 GPL-3.0 覆盖，与这份专有许可直接冲突，且不可逆。
-//
-// 同理不得引入任何 GPL-2.0 / GPL-3.0 / AGPL / LGPL / MPL / EPL / CDDL 代码。
-//
-// ============================================================================
+// 本文件为独立实现，未复制 TAWC、PRoot、QEMU、LXC 或 Termux 补丁源码。
+// 公开文档和 ABI 规范仅用于理解系统约束。
 //
 // 版本演进（v11 起的关键改动）：
 //   - freestanding + 固定基址(0x2000000000) + 内核自我重执行(execveat AT_EMPTY_PATH)
@@ -69,10 +33,8 @@
 // 基准（同设备同脚本，中位数）：exec 1.53ms vs proot 2.33ms；
 //   io/stat/dir/write 快 15~40 倍，getpid 持平。
 //
-// 本文件为从零手写的独立实现，**不含** TAWC/tawcroot/proot 等任何第三方代码。
-// 仅阅读 TAWC 的公开文档以理解设计约束（如「静态链接 + 固定基址让 IP 白名单
-// 跨 re-exec 生效」这类前提），未复制其源码 —— TAWC 整体为 GPL-3.0，任何复制
-// 都会把本文件拖入 GPL，与本文件的专有许可冲突。改动本文件时务必守住这条。
+// 本文件为从零手写的独立实现，未复制 TAWC、PRoot、QEMU 或 LXC 的源码。
+// 公开文档用于理解设计约束，例如静态链接和固定基址的运行器要求。
 //
 // 最初版本（v7）说明：fork 出的子进程全程只用 raw syscall（不碰 bionic libc）
 //
@@ -844,7 +806,7 @@ static int  g_force_container_path;
 // PATH 一律替换成这里的默认值 —— 早先这 4 处硬编码都不含 /eng/bin，于是
 // `dev linux exec` 的容器里 `echo $PATH` 只有发行版目录、`scr` / `dev` 全部
 // not found（真机实测：/eng/bin 里 87 个门脚本都在，就是 PATH 指不到）。
-#define DSH_DEFAULT_PATH "/eng/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+#define DSH_DEFAULT_PATH "/eng/linux-bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 /**
  * 判断一个 PATH 值是不是「Android 宿主那套」。
@@ -942,10 +904,41 @@ static int looks_like_host_path(const char *v) {
 }
 
 static int env_drop_host(const char *e) {
-    // LD_LIBRARY_PATH / LD_PRELOAD：按值判断（见上）
+    // LD_LIBRARY_PATH / LD_PRELOAD / PYTHONHOME / PYTHONPATH：**按值判断**。
+    //
+    // ★PYTHONHOME / PYTHONPATH 加在这里（而不是上面的 bad 名单）是一次实测纠错。
+    //
+    //   问题（issue #134 的第二根因）：宿主引擎的 `EngineConfig.buildEnv` 为
+    //   扩展中心装的 python 扩展设了
+    //       PYTHONHOME=<engineRoot>/extensions/python
+    //   （Termux 编译的 3.14，编译期 prefix 硬编码成 Termux 路径，必须显式指）。
+    //   这个变量随引擎进程环境一路继承；容器里的 `/usr/bin/python3` 是发行版
+    //   自己的 3.12/3.13，读到它会去扩展目录找 `encodings`，找不到就：
+    //       ModuleNotFoundError: No module named 'encodings'
+    //       Fatal Python error: init_fs_encoding: failed to get the Python codec
+    //   于是**所有走 import 的标准库全废**（asyncio/json/ctypes/zipfile/shutil/
+    //   tarfile/http…），而 `python3 -V` 仍然正常（-V 不加载 encodings —— 这也
+    //   是这条最难被常规冒烟测试抓到的原因）。
+    //
+    //   dpkg 的 postinst（python3-minimal 里的 `python3 -m compileall`）只要一次
+    //   import 失败就以非 0 退出 → `dpkg --configure -a` 报 post-installation
+    //   script error → 整批包停在 iU，而且**每轮都撞同一堵墙**，所以「多跑几轮
+    //   收敛」根本不会发生（实测 4 轮后 python3 系列仍是 iU）。
+    //
+    //   实测对照（模拟器 x86_64 / 全新 ubuntu rootfs / python3 已装好）：
+    //     旧 loader + PYTHONHOME=/eng/extensions/python
+    //         → Python path configuration … Fatal Python error … No 'encodings'
+    //     新 loader + 同样输入 → `import json` 正常（打印 ABC）
+    //
+    //   为什么是「按值」而不是「按名字一律砍」：第一版按名字无条件丢，实测把
+    //   **容器内自己 `export PYTHONHOME=/tmp/mine`** 也吃掉了（内层 sh 拿到空值），
+    //   属于误伤合法用法。而真正要丢的那一份，值必然是宿主的 `/data/user/0/…`
+    //   （`activeRoots` 返回的是宿主 File）—— `looks_like_host_path()` 正好命中。
+    //   这样既堵住泄漏，又保留「容器内自己设的照常传下去」，与 LD_* 同一套语义。
     {
-        static const char *ld[] = { "LD_LIBRARY_PATH", "LD_PRELOAD" };
-        for (unsigned i = 0; i < 2; i++) {
+        static const char *ld[] = { "LD_LIBRARY_PATH", "LD_PRELOAD",
+                                    "PYTHONHOME", "PYTHONPATH" };
+        for (unsigned i = 0; i < 4; i++) {
             const char *b = ld[i];
             unsigned k = 0;
             while (b[k] && e[k] == b[k]) k++;
@@ -1058,6 +1051,85 @@ static int env_has_(const char *name) {
     return 0;
 }
 
+// 直接扫内核给的 envp（而不是 g_env_store）。
+//
+// 为什么必须单独一个函数：g_env_store 只在 loader_preload() 里被填充，而
+// ldr_main 里判断 `DSH_ALPINE_DEBUG` 的那一行在**调用之前**求值。用 env_has_
+// 就只能得到恒 0 —— 于是带 DSH_ALPINE_DEBUG=1 启动时一行日志都不打，
+// 崩溃现场完全没有线索（issue #125 的「no output at all」就是这个）。
+// ---- 崩溃现场可观测性（issue #125）----
+//
+// 现场反馈：#125 在 arm64 真机上「rootfs 部署成功、runner 每次 SIGSEGV(rc=139)、
+// 一个字节输出都没有」，连 DSH_ALPINE_DEBUG=1 也静默。两个原因各自都要修：
+//   · dbg 用 env_has_() 读到的是尚未填充的 g_env_store → 恒 0（见下方 ldr_main）；
+//   · 就算打开了，也缺少「死在哪个阶段」的锚点 —— 崩溃发生在 child_run_raw 里，
+//     而那里此前完全没有日志。
+//
+// 这里加两个只有 g_dbg 打开时才生效的东西：阶段标记 + 致命信号兜底打印。
+// 正常路径（g_dbg=0）一行都不打，输出与之前完全一致。
+static int g_dbg;
+static const char *g_stage = "boot";
+
+static void ldr_stage(const char *s) {
+    g_stage = s;
+    if (!g_dbg) return;
+    ldr_puts("LOADER: stage ");
+    ldr_puts(s);
+    ldr_puts("\n");
+}
+
+// 致命信号兜底：打印「死在哪个阶段」再 exit(139)，**不返回**。
+//
+// 为什么不返回：返回就要走 sa_restorer（x86_64 必须自己写裸汇编桩），而
+// 信号是在同一条指令上重复触发的 —— 返回等于立刻再挂一次，只在日志里刷屏。
+// 直接 exit_group 既省掉 restorer 的架构差异，也让 rc 保持 139/135 的语义。
+static void ldr_crash(int sig, void *info, void *uc) {
+    (void)info; (void)uc;
+    ldr_puts("LOADER: crash sig=");
+    ldr_log1("", (long)sig, 10);
+    ldr_puts("LOADER: crash last stage=");
+    ldr_puts(g_stage);
+    ldr_puts("\n");
+    raw6(SYS_exit_group, 128 + sig, 0, 0, 0, 0, 0);
+}
+
+// 安装致命信号处理（仅 g_dbg 时调用）。
+//
+// ★x86_64 必须带 SA_RESTORER 并给 restorer —— 这一条实测踩过：
+//   不带时内核在 do_sigaction 里直接判 -EFAULT，**handler 根本没装上**，
+//   进程随后按默认动作死掉，我们一行字都打不出来（看起来像「没装 handler」）。
+//   aarch64 走 VDSO 的通用 restorer，留 0 即可（与 ldr_sigaction_sigsys 一致）。
+//   handler 本身不返回，所以不需要 SA_SIGINFO。
+static void ldr_install_crash_handlers(void) {
+    char sa[256];
+    ldr_memset(sa, 0, sizeof(sa));
+    *(unsigned long *)(sa + 0) = (unsigned long)ldr_crash;
+#if defined(DSH_ARCH_AARCH64)
+    *(unsigned long *)(sa + 8) = 0x40000000UL;                    // SA_NODEFER
+    *(unsigned long *)(sa + 16) = 0;
+#else
+    *(unsigned long *)(sa + 8) = 0x40000000UL | 0x04000000UL;      // SA_NODEFER | SA_RESTORER
+    *(unsigned long *)(sa + 16) = (unsigned long)__dsh_rt_sigreturn;
+#endif
+    raw6(SYS_rt_sigaction, 11 /*SIGSEGV*/, (long)sa, 0, 8, 0, 0);
+    raw6(SYS_rt_sigaction,  7 /*SIGBUS*/,  (long)sa, 0, 8, 0, 0);
+    raw6(SYS_rt_sigaction,  4 /*SIGILL*/,  (long)sa, 0, 8, 0, 0);
+    raw6(SYS_rt_sigaction,  6 /*SIGABRT*/, (long)sa, 0, 8, 0, 0);
+}
+
+static int envp_has_(char **envp, const char *name) {
+    if (!envp) return 0;
+    unsigned nl = 0;
+    while (name[nl]) nl++;
+    for (int i = 0; envp[i]; i++) {
+        const char *e = envp[i];
+        unsigned k = 0;
+        while (k < nl && e[k] == name[k]) k++;
+        if (k == nl && e[k] == (char)61) return 1;
+    }
+    return 0;
+}
+
 static void env_fill_defaults(void) {
     if (!env_has_("HOME") && g_env_count < 127)
         scopy_(g_env_store[g_env_count++], "HOME=/root");
@@ -1143,11 +1215,11 @@ static int map_seg_file(long fd, unsigned long target_base, const Elf64_Phdr *ph
 // ================= 子进程：纯 raw syscall 加载并跳转 =================
 static __attribute__((noinline)) void child_run_raw(long argc_dummy) {
     unsigned long ilen = g_interp_len, glen = g_guest_len;
-    if (!ilen || !glen) raw6(SYS_exit_group, 126, 0, 0, 0, 0, 0);
+    if (!ilen || !glen) { ldr_puts("LOADER: no interp/guest\n"); raw6(SYS_exit_group, 126, 0, 0, 0, 0, 0); }
 
     Elf64_Ehdr *ieh = (Elf64_Ehdr *)g_interp_buf;
     Elf64_Ehdr *geh = (Elf64_Ehdr *)g_guest_buf;
-    if (geh->e_ident[0] != 0x7F) raw6(SYS_exit_group, 125, 0, 0, 0, 0, 0);
+    if (geh->e_ident[0] != 0x7F) { ldr_puts("LOADER: guest not ELF\n"); raw6(SYS_exit_group, 125, 0, 0, 0, 0, 0); }
 
 
 
@@ -1169,6 +1241,7 @@ static __attribute__((noinline)) void child_run_raw(long argc_dummy) {
         if (((Elf64_Phdr *)(g_guest_buf + geh->e_phoff))[i].p_type == PT_INTERP) { guest_static = 0; break; }
     }
 
+    ldr_stage("map-interp");
     // ---- 映射 interp ----
     Elf64_Phdr *iph = (Elf64_Phdr *)(g_interp_buf + ieh->e_phoff);
     unsigned long ilo = ~0UL, ihi = 0;
@@ -1179,7 +1252,7 @@ static __attribute__((noinline)) void child_run_raw(long argc_dummy) {
         if (s < ilo) ilo = s;
         if (e > ihi) ihi = e;
     }
-    if (ilo == ~0UL && !guest_static) raw6(SYS_exit_group, 124, 0, 0, 0, 0, 0);
+    if (ilo == ~0UL && !guest_static) { ldr_puts("LOADER: interp has no PT_LOAD\n"); raw6(SYS_exit_group, 124, 0, 0, 0, 0, 0); }
     if (guest_static) { ilo = 0; ihi = 0; }
     unsigned long ispan = ihi - ilo;
     (void)ispan;
@@ -1207,17 +1280,20 @@ static __attribute__((noinline)) void child_run_raw(long argc_dummy) {
         if (rv < 0 && rv > -4096) {
             rv = raw6(SYS_mmap, want, (long)ispan, 3 /*RW*/, 0x32 /*PRIVATE|ANON|FIXED*/, -1, 0);
         }
-        if (rv < 0 && rv > -4096) raw6(SYS_exit_group, 123, 0, 0, 0, 0, 0);
-        if (rv != want) raw6(SYS_exit_group, 123, 0, 0, 0, 0, 0);
+        if (rv < 0 && rv > -4096) { ldr_puts("LOADER: interp mmap FAIL\n"); raw6(SYS_exit_group, 123, 0, 0, 0, 0, 0); }
+        if (rv != want) { ldr_puts("LOADER: interp mmap misplaced\n"); raw6(SYS_exit_group, 123, 0, 0, 0, 0, 0); }
     }
     if (!guest_static) {
         for (int i = 0; i < ieh->e_phnum; i++) {
             if (iph[i].p_type != PT_LOAD) continue;
-            if (map_seg_file((long)g_interp_fd, IHI, &iph[i]) != 0)
+            if (map_seg_file((long)g_interp_fd, IHI, &iph[i]) != 0) {
+                ldr_puts("LOADER: interp seg map FAIL\n");
                 raw6(SYS_exit_group, 131, 0, 0, 0, 0, 0);
+            }
         }
     }
 
+    ldr_stage("map-guest");
     // ---- 映射 guest ----
     Elf64_Phdr *gph = (Elf64_Phdr *)(g_guest_buf + geh->e_phoff);
     unsigned long glo = ~0UL, ghi = 0;
@@ -1228,7 +1304,7 @@ static __attribute__((noinline)) void child_run_raw(long argc_dummy) {
         if (s < glo) glo = s;
         if (e > ghi) ghi = e;
     }
-    if (glo == ~0UL) raw6(SYS_exit_group, 122, 0, 0, 0, 0, 0);
+    if (glo == ~0UL) { ldr_puts("LOADER: guest has no PT_LOAD\n"); raw6(SYS_exit_group, 122, 0, 0, 0, 0, 0); }
     unsigned long gspan = ghi - glo;
     {
         // 同上：FIXED_NOREPLACE 在 4.17 之前的内核上会被忽略，必须校验落位地址。
@@ -1242,15 +1318,18 @@ static __attribute__((noinline)) void child_run_raw(long argc_dummy) {
         if (rv < 0 && rv > -4096) {
             rv = raw6(SYS_mmap, gwant, (long)gspan, 3, 0x32 /*FIXED*/, -1, 0);
         }
-        if (rv < 0 && rv > -4096) raw6(SYS_exit_group, 121, 0, 0, 0, 0, 0);
-        if (rv != gwant) raw6(SYS_exit_group, 121, 0, 0, 0, 0, 0);
+        if (rv < 0 && rv > -4096) { ldr_puts("LOADER: guest mmap FAIL\n"); raw6(SYS_exit_group, 121, 0, 0, 0, 0, 0); }
+        if (rv != gwant) { ldr_puts("LOADER: guest mmap misplaced\n"); raw6(SYS_exit_group, 121, 0, 0, 0, 0, 0); }
     }
     for (int i = 0; i < geh->e_phnum; i++) {
         if (gph[i].p_type != PT_LOAD) continue;
-        if (map_seg_file((long)g_guest_fd, GHI, &gph[i]) != 0)
+        if (map_seg_file((long)g_guest_fd, GHI, &gph[i]) != 0) {
+            ldr_puts("LOADER: guest seg map FAIL\n");
             raw6(SYS_exit_group, 132, 0, 0, 0, 0, 0);
+        }
     }
 
+    ldr_stage("build-stack");
     // ---- 建栈 ----
     // 栈从 8MB 降到 2MB：实测 guest 程序极少用到 >2MB 栈，
     // 而每次 exec 都 mmap 8MB 匿名区是有代价的（page table + 清零）。
@@ -1258,7 +1337,7 @@ static __attribute__((noinline)) void child_run_raw(long argc_dummy) {
     // 避免每次 exec 预填 512 个页表项（那是固定开销的主要部分之一）。
     unsigned long stksz = 2UL << 20;
     long stk = raw6(SYS_mmap, 0, (long)stksz, 3 /*RW*/, 0x22, -1, 0);
-    if (stk < 0 && stk > -4096) raw6(SYS_exit_group, 120, 0, 0, 0, 0, 0);
+    if (stk < 0 && stk > -4096) { ldr_puts("LOADER: stack mmap FAIL\n"); raw6(SYS_exit_group, 120, 0, 0, 0, 0, 0); }
     unsigned char *sp = (unsigned char *)(stk + stksz);
 
     // 字符串区（逆序压）
@@ -1341,6 +1420,7 @@ static __attribute__((noinline)) void child_run_raw(long argc_dummy) {
     for (int i = ac - 1; i >= 0; i--) { sp -= 8; *(uint64_t *)sp = (uint64_t)ap[i]; }
     sp -= 8; *(uint64_t *)sp = (uint64_t)ac;
 
+    ldr_stage("jump-entry");
     // 静态：直接从 guest 入口进；动态：先进 interp 的入口
     unsigned long entry = guest_static ? (GHI + geh->e_entry) : (IHI + ieh->e_entry);
     // ★跳转前必须解除 SIGSYS 阻塞：本函数可能在 SIGSYS handler 内被调用
@@ -1554,6 +1634,86 @@ static long guest_open(const char *path, long flags) {
 // 缓冲 4KB：本函数在 SIGSYS handler 内被调用，handler 跑在 64KB altstack 上，
 // 再叠 4KB 是实测可接受的上限（旧注释记过：多开两个 PATH_MAX 会把 rg 的并发
 // 崩溃率从 3/15 放大到 10/15）。
+// ★把绝对软链接目标改写成相对目标（v0.1.22，模拟器 2026-12-05 取证）。
+//
+// 背景：guest 里 symlink("/var/cache/apt/archives/x.deb", "/tmp/d/0-x.deb") 写进
+//   inode 的是**原样字符串**。内核解析软链接时按**宿主根**去找那个绝对路径，
+//   而 rootfs 之外根本没有 /var/cache/... —— 于是 ENOENT。
+//
+//   受害者不是个别程序：apt 把每个待装的 deb **软链**进
+//   /tmp/apt-dpkg-install-XXXX/N-name.deb 再让 dpkg --recursive 处理，dpkg 一 stat
+//   就报
+//     dpkg: error: cannot stat pathname '/tmp/apt-dpkg-install-XXXX/0-...deb':
+//       No such file or directory
+//   → **Ubuntu 下任何包都装不上**（apt-get install 全部失败）。
+//   这也是「乌班图基本用不了」的直接原因之一：没有 curl/python3/gcc，什么也做不了。
+//
+//   单变量对照（同机、同 app、同目录、同 deb、同 dpkg 命令，只改目标写法）：
+//     目标绝对 → head/cat 报 ENOENT，dpkg --unpack 报 cannot stat
+//     目标相对 → head 读出 "!<ar"，dpkg --unpack 成功
+//
+// 做法：建链时若目标是绝对路径，就按「链接所在目录」换成相对路径再写进 inode。
+//   guest 用 readlink 会看到相对形式（proot/Termux 同样是这个取舍：容器内的
+//   绝对路径不属于宿主命名空间，只能改写）。rootfs 解包时 RootfsStore 早已
+//   用同样的相对化策略处理 tar 里的绝对软链接，这里补上运行时的那一半。
+//
+// 仅在「链接与目标都不落在 bind 挂载点/伪文件系统」时改写：命中之一时相对化
+// 会算错基准目录，宁可保持原行为。
+static int dev_passthrough(const char *p);   // 定义在后面（伪文件系统透传）
+
+static int ldr_rel_target(const char *linkpath, const char *target, char *out) {
+    if (!linkpath || !target) return 0;
+    if (linkpath[0] != (char)47 || target[0] != (char)47) return 0;
+    if (bind_map(target, out)) return 0;          // 目标在 bind 挂载点下 → 不改
+    if (bind_map(linkpath, out)) return 0;        // 链接在 bind 挂载点下 → 不改
+    if (dev_passthrough(target) || dev_passthrough(linkpath)) return 0;
+
+    // 链接父目录范围：最后一个 '/' 之前（根目录时任为 "/"）
+    int dir_end = 1;
+    for (int i = 1; linkpath[i]; i++) {
+        if (linkpath[i] == (char)47) dir_end = i;
+    }
+
+    // 逐段消掉公共前缀
+    int li = 1, ti = 1;
+    while (li < dir_end && target[ti]) {
+        int ll = 0, tl = 0;
+        while (linkpath[li + ll] && linkpath[li + ll] != (char)47) ll++;
+        while (target[ti + tl] && target[ti + tl] != (char)47) tl++;
+        if (ll == 0 || ll != tl) break;
+        int same = 1;
+        for (int k = 0; k < ll; k++) {
+            if (linkpath[li + k] != target[ti + k]) { same = 0; break; }
+        }
+        if (!same) break;
+        li += ll;
+        ti += tl;
+        if (li < dir_end && linkpath[li] == (char)47) li++;
+        if (target[ti] == (char)47) ti++;
+    }
+
+    // 目录里剩下的每一段换成 ".."（只写 out，不多占 altstack）
+    int o = 0;
+    while (li < dir_end) {
+        int ll = 0;
+        while (linkpath[li + ll] && linkpath[li + ll] != (char)47) ll++;
+        if (ll <= 0) { li++; continue; }
+        if (o + 3 >= PATH_MAX) return 0;
+        out[o++] = '.'; out[o++] = '.';
+        li += ll;
+        if (li < dir_end && linkpath[li] == (char)47) li++;
+        if (o + 1 < PATH_MAX) out[o++] = (char)47;
+    }
+    while (target[ti]) {
+        if (o + 1 >= PATH_MAX) return 0;
+        out[o++] = target[ti++];
+    }
+    while (o > 0 && out[o - 1] == (char)47) o--;   // 去掉尾部 '/'
+    if (o == 0) return 0;                          // 相对化为空 → 保持原样
+    out[o] = 0;
+    return 1;
+}
+
 static int ldr_link_denied(long rc) {
     // EPERM(1) / EACCES(13) / EOPNOTSUPP(95) / EROFS(30)
     return rc == -1 || rc == -13 || rc == -95 || rc == -30;
@@ -1719,6 +1879,7 @@ static void sigsys(int s, siginfo_t *info, void *uc) {
     (void)s;
     ucontext_t *u = (ucontext_t *)uc;
     greg_t *g = u->uc_mcontext.gregs;
+    unsigned long resume_ip = (unsigned long)g[REG_RIP];
     unsigned long long r[9];
     r[0] = (unsigned long long)g[REG_RDI];
     r[1] = (unsigned long long)g[REG_RSI];
@@ -1746,7 +1907,90 @@ static void sigsys(int s, siginfo_t *info, void *uc) {
     g[REG_R10] = (greg_t)r[3];
     g[REG_R8]  = (greg_t)r[4];
     g[REG_R9]  = (greg_t)r[5];
-    g[REG_RAX] = (greg_t)r[0];
+    // A rewound clone must retry with its syscall number, not its new flags.
+    g[REG_RAX] = (greg_t)(g[REG_RIP] < (greg_t)resume_ip ? r[8] : r[0]);
+}
+#endif
+
+#if defined(DSH_ARCH_X86_64)
+// 把「老式无 dirfd 路径 syscall」翻译成等价 *at 号（dirfd 原样传，路径不翻译）。
+//
+// ## 为什么必须翻译，不能原样重发
+//
+// Android 的 zygote 给每个 App 进程额外装了一层 seccomp：它**只按 syscall 号
+// 判**，不看调用者 IP。我们自己的过滤器按 IP 白名单放行 loader 段的重发，
+// 于是第一次 trap 进来的老式号（stat=4 / lstat=6 / access=21 / open=2 …）
+// 在 handler 里 raw6 重发同一个号 —— 指令地址在 loader 段被我们放行，但
+// Android 那层照样按号拦 → SIGSYS 再投递 → 重入守卫（sigsys_impl 开头）
+// 看到 RIP 在 loader 段，直接给 guest 返回 -EPERM。
+//
+// 实测（2026-11-24，模拟器 x86_64 / Android 14 / App uid 10192）：
+//   os.stat ("/proc")  OK    ← fstatat(262) 是 *at 号，Android 放行
+//   os.lstat("/proc") EPERM  ← lstat(6) 被二次拦 → 守卫给 EPERM
+//   os.stat ("/etc")  OK
+//   os.lstat("/etc")  OK    ← 非透传，翻 rootfs 走 newfstatat
+// 同一现象命中 /dev、/sys；连 `ln -s`、`rm /tmp/x` 都 EPERM。
+//
+// 而 aarch64 的通用 ABI **根本没有**老式号（只有 *at 变体），所以整段
+// 只在 x86_64 编译。
+//
+// 返回 1 = 已调用 *at 版本并把结果写进 out；0 = 该号没有 *at 等价物。
+// 参数编号与老式语义严格对应：stat(path,buf)→a1=buf、open(path,fl,md)→a1=fl/a2=md、
+// access(path,md)→a1=md、chown(path,u,g)→a1=u/a2=g、readlink(path,buf,n)→a1=buf/a2=n。
+// ★unlink/rmdir 的老式形式**没有**第二个参数 —— a1 是无意义寄存器，
+//   unlinkat 的 flags 必须写死（实测拿垃圾值当 AT_* 会 EINVAL）。
+static int legacy_path_to_at(long nr, long dirfd, const char *p,
+                             long a1, long a2, unsigned long long *out,
+                             long a3) {
+    (void)a3;
+    switch (nr) {
+    case SYS_stat:
+        *out = (unsigned long long)raw6(SYS_newfstatat, dirfd, (long)p, a1, 0, 0, 0);
+        return 1;
+    case SYS_lstat:
+        *out = (unsigned long long)raw6(SYS_newfstatat, dirfd, (long)p, a1,
+                                        0x100 /*AT_SYMLINK_NOFOLLOW*/, 0, 0);
+        return 1;
+    case SYS_access:
+        *out = (unsigned long long)raw6(SYS_faccessat, dirfd, (long)p, a1, 0, 0, 0);
+        return 1;
+    case SYS_open:
+        *out = (unsigned long long)raw6(SYS_openat, dirfd, (long)p, a1, a2, 0, 0);
+        return 1;
+    case SYS_unlink:
+        *out = (unsigned long long)raw6(SYS_unlinkat, dirfd, (long)p, 0, 0, 0, 0);
+        return 1;
+    case SYS_rmdir:
+        *out = (unsigned long long)raw6(SYS_unlinkat, dirfd, (long)p,
+                                        0x200 /*AT_REMOVEDIR*/, 0, 0, 0);
+        return 1;
+    case SYS_mkdir:
+        *out = (unsigned long long)raw6(SYS_mkdirat, dirfd, (long)p, a1, 0, 0, 0);
+        return 1;
+    case SYS_chmod:
+        *out = (unsigned long long)raw6(SYS_fchmodat, dirfd, (long)p, a1, 0, 0, 0);
+        return 1;
+    case SYS_chown:
+        *out = (unsigned long long)raw6(SYS_fchownat, dirfd, (long)p, a1, a2, 0, 0);
+        return 1;
+    case SYS_lchown:
+        *out = (unsigned long long)raw6(SYS_fchownat, dirfd, (long)p, a1, a2,
+                                        0x100 /*AT_SYMLINK_NOFOLLOW*/, 0);
+        return 1;
+    case SYS_utime:
+    case SYS_utimes:
+        // utimes 的 timeval→timespec 不换算（见老式分支里的说明：只是亚秒偏差）
+        *out = (unsigned long long)raw6(SYS_utimensat, dirfd, (long)p, a1, 0, 0, 0);
+        return 1;
+    case SYS_readlink:
+        *out = (unsigned long long)raw6(SYS_readlinkat, dirfd, (long)p, a1, a2, 0, 0);
+        return 1;
+    case SYS_mknod:
+        *out = (unsigned long long)raw6(SYS_mknodat, dirfd, (long)p, a1, a2, 0, 0);
+        return 1;
+    default:
+        return 0;
+    }
 }
 #endif
 
@@ -1784,9 +2028,34 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     if ((trap_ip >> 32) == (unsigned long)DSH_LOADER_BASE_HI) {
         g_guard_hits++;
         if (nr > 0 && nr < 512) g_guard_nr[nr]++;
+        // ★debug 下把「是哪个号被外层拦了」打出来（issue #125）。
+        //
+        //   重入守卫只能判定「这次重发必然再被拦」，无法知道是**哪个** syscall：
+        //   不同设备的 zygote seccomp 策略不同（同族历史上依次踩过 poll(7)、
+        //   select(23)、fork(57)、execveat(322)）。现场报告若能带上这个号，
+        //   下次就能直接加翻译规则，不必再靠猜。
+        //   每个号只打一次（多线程下反复刷屏没有信息量）。
+        if (g_dbg && nr > 0 && nr < 512 && g_guard_nr[nr] == 1) {
+            ldr_puts("LOADER: guard-hit nr=");
+            ldr_log1("", nr, 10);
+        }
         r[0] = (unsigned long long)(long)-EPERM;
         return;
     }
+    // Android denies clone3 in the app domain. glibc retries legacy clone only
+    // on ENOSYS; reissuing clone3 would instead hit the guard and return EPERM.
+    if (nr == SYS_clone3) {
+        r[0] = (unsigned long long)(long)-ENOSYS;
+        return;
+    }
+#if defined(DSH_ARCH_X86_64)
+    // getpgrp is an old x86 syscall rejected by Android; getpgid(0) is identical.
+    // Bash calls it even for noninteractive `bash -c`, before running any command.
+    if (nr == SYS_getpgrp) {
+        r[0] = (unsigned long long)raw6(SYS_getpgid, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+#endif
     // ★poll → ppoll（v1.6.17，必须放在最前面；仅 x86_64）。
     //
     //   Android 给 App 装的那层 seccomp 策略在 x86_64 上允许 ppoll(271)、
@@ -1867,6 +2136,63 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         r[0] = (unsigned long long)sel_r;
         return;
     }
+    // ★time → clock_gettime（v1.7.x；仅 x86_64，与 poll/select/fork 同源问题）。
+    //
+    //   ★★这是 issue #132「Ubuntu 装包全失败」的**第一性成因**：
+    //
+    //   现象链（三层证据互相印证，2026-11-25 模拟器 x86_64 / Android 14）：
+    //     ① 手工跑 gpgv 校验 InRelease，它自己直说：
+    //          gpgv: Signature made Thu Apr 25 15:11:21 2024 UTC
+    //          gpgv: Fatal: time() failed
+    //     ② apt 报「Release file ... is not valid yet
+    //          (invalid for another 19838d 15h 10min 24s)」
+    //        而 19838 天**恰好**等于那个 Release 的 Date 字段
+    //        （Thu, 25 Apr 2024 15:10:33 UTC）距 epoch 0 的天数
+    //        ！ 差一天都不差 —— 说明 apt 拿到的时间是 **0**，不是当前时间。
+    //     ③ 容器内裸 syscall（python ctypes，注意 228 的 a0 是 clk_id 不是指针，
+    //        第一版把指针传给 a0，得到 errno=22 EINVAL，误判成「228 也被拦」）：
+    //          time(201, &t)                        rc=-1 errno=1 EPERM  ← 真被拦
+    //          clock_gettime(228, CLOCK_REALTIME)   rc=0  sec 正确        ← 放行
+    //          gettimeofday(96)                     rc=0  sec 正确
+    //          clock_gettime64(403)                 rc=-1 errno=1 EPERM
+    //          date +%s                             正确（走 vDSO，不落 syscall）
+    //
+    //   机制：Android 给 App 进程装的那层 zygote seccomp **按号拦、不看 IP**，
+    //   它挡 time(201)。我们 handler 里没有 case SYS_time → 落到函数末尾
+    //   default 原样重发 201 → 外层再拦 → 重入守卫给 guest -EPERM。
+    //   gpgv 的判定逻辑是「签名时间 > 当前时间 ⇒ 未来」，拿不到时间时它会
+    //   退化成 0，于是**每一个** Release 都被判成「19838 天后才生效」。
+    //   用户看到的是「GPG error: At least one invalid signature was
+    //   encountered」+「Unable to locate package」，极易误判成镜像源或
+    //   签名坏了，实际是**容器里没有可信的当前时间**。
+    //
+    //   修法：time(201) 翻译成 clock_gettime(228, CLOCK_REALTIME=0)。
+    //   选 228 而不是 96 的理由：228 是「精确到纳秒的当前墙上时间」的原生接口，
+    //   与 time() 语义一一对应；96 只是兼容入口。两者在 App 域都放行（第 ③ 条实测），
+    //   所以 96 留作 228 失败时的兜底。
+    //   time(tloc) 的语义：返回值写入 tloc（可为 NULL），同时返回秒数。
+    if (nr == SYS_time) {
+        struct dsh_ts_time { long tv_sec; long tv_nsec; };
+        struct dsh_ts_time ts;
+        long tg_r = raw6(SYS_clock_gettime, 0 /*CLOCK_REALTIME*/, (long)&ts, 0, 0, 0, 0);
+        if (tg_r < 0) {
+            // clock_gettime 也失败时退回 gettimeofday（它不在拦截名单里，
+            // 上面第 ③ 条实测 rc=0），保证 time() 不会连「1970」都给不出。
+            struct dsh_tv_time { long tv_sec; long tv_usec; };
+            struct dsh_tv_time tv;
+            if (raw6(SYS_gettimeofday, (long)&tv, 0, 0, 0, 0, 0) == 0) {
+                ts.tv_sec = tv.tv_sec;
+                tg_r = 0;
+            }
+        }
+        if (tg_r >= 0) {
+            if (r[0]) *(long *)(unsigned long long)r[0] = ts.tv_sec;
+            r[0] = (unsigned long long)ts.tv_sec;
+        } else {
+            r[0] = (unsigned long long)(long)-EPERM;
+        }
+        return;
+    }
 #endif
     // ★fork → clone（v1.7.x；仅 x86_64，与 poll/select 同源问题）。
     //
@@ -1927,6 +2253,177 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         return;
     }
 #endif
+    // ★pipe → pipe2（2026-11-22；仅 x86_64，与 poll/select/fork/dup2 同源问题）。
+    //
+    //   实证（模拟器 x86_64 / Android 34、App 域容器内 python3 走 musl libc
+    //   做裸 syscall 交替，各 3 次，见 /tmp/o6.log）：
+    //       syscall(22)  pipe  -> rc=-1 errno=1 EPERM          3/3（fds 保持 0,0）
+    //       syscall(293) pipe2 -> rc=0  fds=(17,18)(19,20)(21,22)  3/3
+    //   负对照同时成立：adb shell / su 0 / run-as 三个域里 `echo hi | cat`
+    //   全正常 —— 只有「App 域 + 经 loader」这条链路上 pipe 被拒。
+    //
+    //   用户侧表现：busybox ash 里任何管道都失败
+    //       /bin/sh: can not create pipe: Bad file descriptor   (rc=2)
+    //   于是 `a | b`、`strace -o`（open_dummy_desc 先要 pipe）、Xvfb（用
+    //   pipe/socketpair 起子进程）全部废掉 —— 容器能起、单条命令能跑，
+    //   一带管道就坏。这也是「装完 xvfb 却起不来、/tmp/.X11-unix 没 socket」
+    //   的真正原因，此前一直误判为 XKB 编译失败。
+    //
+    //   语义对齐：pipe(fds) 与 pipe2(fds, 0) 完全等价 —— pipe2 多的第二个
+    //   参数是 flags，传 0 就没有 O_CLOEXEC / O_NONBLOCK，与 pipe 一致。
+    //
+    //   ★只在 x86_64 编译：aarch64 的通用 ABI 没有 __NR_pipe（只有
+    //   __NR_pipe2=59），musl 的 pipe() 在那里本来就直走 pipe2。真机 arm64
+    //   一直正常，只有 x86_64 踩这个坑 —— 它藏得久、直到模拟器上装 Xvfb 才暴露。
+#if defined(DSH_ARCH_X86_64)
+    if (nr == SYS_pipe) {
+        r[0] = (unsigned long long)raw6(SYS_pipe2, (long)r[0], 0, 0, 0, 0, 0);
+        return;
+    }
+#endif
+    // ★accept / epoll_create / eventfd / inotify_init / signalfd 的等价翻译
+    //   （2026-11-22；仅 x86_64，与 pipe/poll/select/fork/dup2 同源问题）。
+    //
+    //   同一类坑：Android 那层 seccomp 只按 syscall 号判，x86_64 上的「老式」号
+    //   一律 EPERM，而它们的「新式」等价号全部放行。逐条实测（模拟器 x86_64 /
+    //   Android 34 / App 域容器内 python3 走 musl libc 裸 syscall，每组都带
+    //   真实可用参数，不是空传）：
+    //       accept(43)        -> -1 EPERM    accept4(288)        -> fd=16
+    //       epoll_create(213) -> -1 EPERM    epoll_create1(291)  -> fd=15/17/18
+    //       eventfd(284)      -> -1 EPERM    eventfd2(290)       -> fd=13
+    //       inotify_init(253) -> -1 EPERM    inotify_init1(294)  -> fd=14
+    //       signalfd(282)     -> -1 EPERM    signalfd4(289)      -> -1 EINVAL(仅参数)
+    //   accept 那两行是关键：**先让客户端真连上来**再调，老号仍然 EPERM，
+    //   说明不是「没有待处理连接」的 EAGAIN，而是拒之门外。
+    //
+    //   用户侧表现（Xvfb 端到端实测）：Xvfb 能起、能 bind、客户端 connect 也
+    //   成功，但服务端**永远不接受连接** —— x71.log 每秒刷
+    //       _XSERVTransSocketUNIXAccept: accept() failed
+    //   客户端 connect OK 0.00s 之后一个字节都收不到（recv 超时）。
+    //   这解释了「Xvfb 进程活着、/tmp/.X11-unix 有 socket、画面却永远不出现」：
+    //   此前一直判成 XKB 编译失败，真因是 Xorg 的 Xtrans 用 accept()，一被拒
+    //   就丢弃该连接，重试到死循环。setgid 短路（下面那段）解决的是「子进程起
+    //   不来」，这一段解决的是「客户端连不上」，两个坑先后都得修。
+    //
+    //   语义对齐（逐条都是内核层面等价，不是近似）：
+    //     accept(fd, addr, len)          == accept4(fd, addr, len, 0)
+    //         —— 第四个参数 flags 传 0 就没有 SOCK_CLOEXEC/SOCK_NONBLOCK。
+    //     epoll_create(size)             == epoll_create1(0)
+    //         —— size 自 2.6.8 起被忽略，但**内核仍校验 size > 0**，
+    //            所以 size <= 0 必须自己返回 -EINVAL（实测 epoll_create(0)
+    //            在放行时也是 EINVAL，这里要保持一致）。
+    //     eventfd(initval)               == eventfd2(initval, 0)
+    //     inotify_init()                 == inotify_init1(0)
+    //     signalfd(fd, mask, flags)      == signalfd4(fd, mask, 8, flags)
+    //         —— signalfd 的第三个参数是 flags，内核隐含 sigsetsize；
+    //            signalfd4 把它显式化，x86_64 内核的 sigset_t 就是 8 字节。
+    //
+    //   ★只在 x86_64 编译：aarch64 的通用 ABI 没有 epoll_create/eventfd/
+    //   inotify_init/signalfd 这些老号（只有 *1/*2 版本），写进去连宏都没有、
+    //   直接编译失败。真机 arm64 因此一直是好的。
+#if defined(DSH_ARCH_X86_64)
+    if (nr == SYS_accept) {
+        r[0] = (unsigned long long)raw6(SYS_accept4, (long)r[0], (long)r[1],
+                                        (long)r[2], 0, 0, 0);
+        return;
+    }
+    if (nr == SYS_epoll_create) {
+        long ep_size = (long)(int)r[0];
+        if (ep_size <= 0) { r[0] = (unsigned long long)(long)-EINVAL; return; }
+        r[0] = (unsigned long long)raw6(SYS_epoll_create1, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    if (nr == SYS_eventfd) {
+        r[0] = (unsigned long long)raw6(SYS_eventfd2, (long)r[0], 0, 0, 0, 0, 0);
+        return;
+    }
+    if (nr == SYS_inotify_init) {
+        r[0] = (unsigned long long)raw6(SYS_inotify_init1, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    if (nr == SYS_signalfd) {
+        // signalfd 的第三个参数是 flags（不是 sigsetsize），内核隐含 8 字节集
+        r[0] = (unsigned long long)raw6(SYS_signalfd4, (long)r[0], (long)r[1],
+                                        8, (long)r[2], 0, 0);
+        return;
+    }
+#endif
+    // ★身份类 syscall 的语义短路（2026-11-22；不区分架构，见下）。
+    //
+    //   根因（strace 实证，xv3.log 的 9357 子进程）：Xorg 起子进程的
+    //   System()/Popen 家族在 fork 后、execve **之前**先做一次
+    //       getgid() -> setgid(getgid()) -> setuid(getuid())
+    //   这是「降权到自身」的固定动作；任一步失败就 exit(127)，**不 exec**。
+    //   完整序列（模拟器 x86_64 / Android 34 / App 域 / 经本 loader）：
+    //       9357  getgid()          = 10197
+    //       9357  setgid(10197)     = 106
+    //       9357  --- SIGSYS {si_syscall=__NR_setgid} ---
+    //       9357  rt_sigreturn(...) = -1 EPERM
+    //       9357  exit_group(127)   = ?        ← 一次 execve 都没有
+    //   外层那层 zygote seccomp 只按号判：setuid(105)/setgid(106)/
+    //   setreuid(113)/setregid(114)/setresgid(119)/setfsuid(122)/
+    //   setfsgid(123) 全 EPERM，**只有 setresuid(117) 放行**（实测各 3 次）。
+    //   setresgid 也被拦，所以「gid 版等价翻译」这条路是死的 —— 只能短路。
+    //
+    //   用户侧表现：Xvfb 报
+    //       XKB: Failed to compile keymap
+    //       Keyboard initialization failed. This could be a missing or
+    //       incorrect setup of xkeyboard-config.
+    //       (EE) Failed to activate virtual core keyboard: 2
+    //   /tmp/.X11-unix 里永远没有 socket —— 看起来像 xkeyboard-config 装坏了、
+    //   或 xkbcomp 找不到，实际是**子进程压根没起来**。此前长期误判为 XKB
+    //   编译失败 / xkbcomp 不 fork（见「wrapper 从未被调用」那段取证）。
+    //   实测对照：同一份 rootfs 手工 xkbcomp -w 0 km.xkb out.xkm 直接 rc=0、
+    //   产出 12152 B 的 xkm；xkbcomp -version 也正常 —— 二进制与数据都好的。
+    //
+    //   ★为什么可以短路而不是翻译：本容器里 uid==euid==gid==egid 恒成立
+    //   （loader 从不做真实凭据切换）。这些 syscall 在「参数等于当前身份」时，
+    //   内核对非特权进程的语义本来就是**返回 0 且不改变任何东西**
+    //   （setresgid(-1,-1,-1) 是纯查询、成功）。所以对「同值 / -1」的组合
+    //   直接返回 0，与内核行为逐位等价。
+    //
+    //   ★要求不满足时**必须诚实地给 EPERM**：任何一次真实降权/提权
+    //   （例如 setuid(0)）都不能假装成功 —— 那会把「容器里其实还是 App uid」
+    //   这个事实藏起来，后续所有权限判断都会错。所以这里只放行
+    //   「-1 或等于当前 uid/gid」的参数组合，其余一律 -EPERM。
+    //
+    //   ★setgroups 故意不处理：非特权进程调它内核**总是** EPERM，
+    //   短路成 0 就是伪造成功。让它照旧失败是诚实答案。
+    //
+    //   ★setfsuid/setfsgid 特殊：它们**从不返回错误**，返回值是「原来的 fsuid」。
+    //   本进程 fsuid 恒等于 uid，所以无条件回当前 uid/gid 即精确等价
+    //   （参数非法时内核对它也是「不改、返回旧值」）。
+    //
+    //   ★不加架构 #if：真机 aarch64 很可能同样被拦（同一套 zygote 策略），
+    //   而本分支只在「外层真的 trap 了这个号」时才会被调用 —— 没被拦的架构上
+    //   这段代码永远不会进，零开销。
+    if (nr == SYS_setuid || nr == SYS_setgid || nr == SYS_setreuid ||
+        nr == SYS_setregid || nr == SYS_setresuid || nr == SYS_setresgid ||
+        nr == SYS_setfsuid || nr == SYS_setfsgid) {
+        long cur_uid = raw6(SYS_getuid, 0, 0, 0, 0, 0, 0);
+        long cur_gid = raw6(SYS_getgid, 0, 0, 0, 0, 0, 0);
+        long i0 = (long)(int)r[0], i1 = (long)(int)r[1], i2 = (long)(int)r[2];
+        int ok = 0;
+        if (nr == SYS_setfsuid) { r[0] = (unsigned long long)cur_uid; return; }
+        if (nr == SYS_setfsgid) { r[0] = (unsigned long long)cur_gid; return; }
+        if (nr == SYS_setuid) {
+            ok = (i0 == -1 || i0 == cur_uid);
+        } else if (nr == SYS_setgid) {
+            ok = (i0 == -1 || i0 == cur_gid);
+        } else if (nr == SYS_setreuid) {
+            ok = ((i0 == -1 || i0 == cur_uid) && (i1 == -1 || i1 == cur_uid));
+        } else if (nr == SYS_setregid) {
+            ok = ((i0 == -1 || i0 == cur_gid) && (i1 == -1 || i1 == cur_gid));
+        } else if (nr == SYS_setresuid) {
+            ok = ((i0 == -1 || i0 == cur_uid) && (i1 == -1 || i1 == cur_uid) &&
+                  (i2 == -1 || i2 == cur_uid));
+        } else {
+            ok = ((i0 == -1 || i0 == cur_gid) && (i1 == -1 || i1 == cur_gid) &&
+                  (i2 == -1 || i2 == cur_gid));
+        }
+        r[0] = ok ? 0ULL : (unsigned long long)(long)-EPERM;
+        return;
+    }
     long a0 = (long)(int)(unsigned int)r[0];
     unsigned long long a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4], a5 = r[5];
     // ★自愈：guest 可能用 pthread_sigmask 把 SIGSYS 阻塞掉（nginx/postgres 这类
@@ -2205,11 +2702,20 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     case SYS_lchown: case SYS_utimes: case SYS_mknod: {
         const char *lp = (const char *)r[0];
         if (!lp || lp[0] != '/') {
-            // 相对路径（由内核按 cwd 或 dirfd 解析）——原样转发。
+            // 相对路径（由内核按 cwd 解析）——**不能原样重发老式号**。
             // ★这里同样必须就地转发，不能 `break`：
             //   break 会落到函数末尾 default，而那里用的是
             //   a0 = (long)(int)(unsigned int)r[0]，指针被截断成 32 位。
             //   实测症状：容器内 `cd /tmp && cat rel` 报 Bad address。
+            //
+            // ★★而「原样重发」在 App 进程里会被 Android 的 zygote seccomp
+            //   二次拦截（只按号判），重入守卫给 EPERM —— 实测相对路径也中：
+            //     cd /etc && python3 -c 'os.lstat("hostname")'  → EPERM
+            //     cd /etc && python3 -c 'os.stat("hostname")'   → OK
+            //   所以相对路径走同一张翻译表（dirfd=AT_FDCWD，路径不翻译）。
+            //   guest 的 cwd 与宿主 cwd 是同一个（chdir 在本层做过翻译），
+            //   因此 AT_FDCWD 对相对路径在语义上与原调用完全等价。
+            if (legacy_path_to_at(nr, -100, lp, a1, a2, &r[0], a3)) return;
             r[0] = (unsigned long long)raw6(nr, (long)lp, a1, a2, a3, a4, a5);
             return;
         }
@@ -2265,8 +2771,44 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             //   都会这样（只是恰好只有透传路径才走 break）。
             //
             //   注意要用**原始 r[0]**（64 位），不是 a0。
-            r[0] = (unsigned long long)raw6(nr, (long)lp, a1, a2, a3, a4, a5);
-            return;
+            //
+            // ★★但「原样重发老式号」在 App 进程里**必然被二次拦截**
+            //   （2026-11-24 实测，模拟器 x86_64 / Android 14 / App uid）：
+            //
+            //   Android 的 zygote 给每个 App 进程额外装了一层 seccomp，它只按
+            //   syscall **号**判、不看调用者 IP。我们自己的过滤器按 IP 白名单放
+            //   行 loader 段（0x2xxxxxxx）的重发，于是第一次 trap 进来的 e.g.
+            //   lstat(6) 在 handler 里 raw6 重发 6 —— 指令地址在 loader 段被我们
+            //   放行，但 Android 那层照样按号拦 → SIGSYS 再投递 → 重入守卫（见
+            //   sigsys_impl 开头）判定 RIP 在 loader 段，直接给 guest 返回 -EPERM。
+            //
+            //   实测矩阵（python os.* / 直接 syscall 两条路径都验证过）：
+            //     os.stat ("/proc")  OK    ← fstatat(262) 是 *at 号，Android 放行
+            //     os.lstat("/proc") EPERM  ← lstat(6) 被二次拦 → 守卫给 EPERM
+            //     os.stat ("/etc")  OK
+            //     os.lstat("/etc")  OK    ← 非 passthrough，翻 rootfs 走 newfstatat
+            //   同一现象也命中 /dev、/sys；连 `ln -s`、`rm /tmp/x` 都 EPERM。
+            //
+            //   后果不是「少个工具」，而是**绝对符号链接全部失效**：
+            //   容器里 369 个相对链接（→ ../../bin/busybox）能跟随，只有 1 个
+            //   绝对链接 /usr/bin/dotnet → /usr/lib/dotnet/dotnet 跟不动，
+            //   于是 `dotnet` 报 "not found" 而 /usr/lib/dotnet/dotnet --version
+            //   正常返回 8.0.134 —— 极易被误判成「包没装好」。
+            //   mono 的 /usr/bin/mono → mono-sgen 是相对的，所以它没暴露。
+            //
+            //   正解：透传路径**必须翻译成 *at 号**再发，不能原样重发老式号。
+            //   翻译表与下面 switch 里对 rootfs 路径用的完全同一套（语义等价
+            //   且已被大量实测覆盖），只是 dirfd 用 AT_FDCWD、路径不翻译。
+            {
+                // ★透传路径也**必须翻译成 *at 号**：原样重发老式号会被
+                //   Android 的 zygote seccomp 二次拦截 → 重入守卫给 EPERM。
+                //   完整实测与机制见 legacy_path_to_at 的注释。
+                if (legacy_path_to_at(nr, -100, lp, a1, a2, &r[0], a3)) return;
+                // 没有 *at 等价物的（如 truncate）保留原样重发；
+                // 这类号若是 App 进程不拦的，保留原样语义最安全。
+                r[0] = (unsigned long long)raw6(nr, (long)lp, a1, a2, a3, a4, a5);
+                return;
+            }
         }
         char lbuf[PATH_MAX];
         long lfd = -100;
@@ -2357,20 +2899,47 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         const char *np = (const char *)r[1];
         if (!op || op[0] != '/' || !np || np[0] != '/') {
             // 同上面那条：必须就地转发，`break` 会落到 default 用截断的 a0。
-            r[0] = (unsigned long long)raw6(nr, (long)op, (long)np, a2, a3, a4, a5);
+            //
+            // ★且必须翻成 *at 号：老式 rename(82)/link(86) 在 App 进程里会被
+            //   Android 的 zygote seccomp 二次拦（只按号判），重入守卫给 EPERM。
+            //   实测 `ln -s` / `rm /tmp/x` 全 EPERM 就是这个原因。
+            if (nr == SYS_rename) {
+                r[0] = (unsigned long long)raw6(SYS_renameat, -100, (long)op,
+                                                -100, (long)np, 0, 0);
+            } else {
+                r[0] = (unsigned long long)raw6(SYS_linkat, -100, (long)op,
+                                                -100, (long)np, 0, 0);
+            }
             return;
         }
         char ob[PATH_MAX], nb[PATH_MAX];
         long ofd = -100, nfd = -100;
-        if (!bind_map(op, ob)) { make_rel(ob, op); ofd = g_rootfs_fd; }
-        if (!bind_map(np, nb)) { make_rel(nb, np); nfd = g_rootfs_fd; }
+        // ★伪文件系统透传（v1.7.17，真机 2026-11-20）。详见 SYS_linkat 处的完整说明。
+        //   漏掉时 /proc 下的路径会被翻成 rootfs 相对路径 -> ENOENT。
+        //
+        // ⚠️ 必须用开关变量决定「传给内核的到底是原指针还是翻译后的缓冲」，不能
+        //   写成「if (dev_passthrough(p)) { 什么都不做 }」然后照样传缓冲 —— 那样
+        //   透传命中的一侧缓冲从未被写过，是未初始化的栈内存，却被当成路径交给
+        //   内核（实测 /proc/self/fd/1 变成空串 / 随机内容，透传等于没做）。
+        //   gcc -O2 -Wall -Wextra 对此不报 warning（未初始化指针只被传递、未被
+        //   解引用，不在「可能未初始化」的检出范围），光看编译输出发现不了。
+        //   同样的开关写法见 SYS_linkat（:3170 附近）。
+        int o_pass = dev_passthrough(op);
+        int n_pass = dev_passthrough(np);
+        if (!o_pass && !bind_map(op, ob)) { make_rel(ob, op); ofd = g_rootfs_fd; }
+        if (!n_pass && !bind_map(np, nb)) { make_rel(nb, np); nfd = g_rootfs_fd; }
+        const char *use_op = o_pass ? op : ob;
+        const char *use_np = n_pass ? np : nb;
         if (nr == SYS_rename) {
-            r[0] = (unsigned long long)raw6(SYS_renameat, ofd, (long)ob,
-                                            nfd, (long)nb, 0, 0);
+            r[0] = (unsigned long long)raw6(SYS_renameat, ofd, (long)use_op,
+                                            nfd, (long)use_np, 0, 0);
         } else {
-            long lr = raw6(SYS_linkat, ofd, (long)ob, nfd, (long)nb, 0, 0);
+            long lr = raw6(SYS_linkat, ofd, (long)use_op, nfd, (long)use_np, 0, 0);
             // app 域被 SELinux 禁掉 link → 复制兜底（见 ldr_copy_link 注释）
-            if (lr < 0 && ldr_link_denied(lr)) lr = ldr_copy_link(ofd, ob, nfd, nb);
+            //   同样必须用 use_op/use_np：透传命中的一侧 ob/nb 是未初始化栈缓冲，
+            //   传给 ldr_copy_link 会拿垃圾路径去 openat（这条漏了就是同一个坑的
+            //   第三处，走上兜底路径时才会触发，更难复现）。
+            if (lr < 0 && ldr_link_denied(lr)) lr = ldr_copy_link(ofd, use_op, nfd, use_np);
             r[0] = (unsigned long long)lr;
         }
         return;
@@ -2391,15 +2960,19 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     case SYS_symlink: {
         const char *tp = (const char *)r[0];
         const char *np = (const char *)r[1];
+        char nb[PATH_MAX], tb[PATH_MAX];
+        // 绝对目标相对化（见 ldr_rel_target），否则落在宿主根上 ENOENT。
+        if (ldr_rel_target(np, tp, tb)) tp = tb;
         // linkpath 必须是绝对的才需要翻译；相对 linkpath 由内核按 cwd 解析。
         if (!np || np[0] != '/') {
-            r[0] = (unsigned long long)raw6(nr, (long)tp, (long)np, a2, a3, a4, a5);
+            // 同上：relative linkpath 也必须走 symlinkat，老式 symlink(88)
+            // 会被 Android 的 seccomp 二次拦 → 重入守卫 EPERM。
+            r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)tp, -100, (long)np, 0, 0, 0);
             return;
         }
-        char nb[PATH_MAX];
         long nfd = -100;
         if (!bind_map(np, nb)) { make_rel(nb, np); nfd = g_rootfs_fd; }
-        // target 原样传（不翻译、不 bind）
+        // target 已是 guest 相对形式，不再翻译、不 bind
         r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)tp, nfd, (long)nb, 0, 0, 0);
         return;
     }
@@ -2836,13 +3409,30 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     }
 
     case SYS_faccessat2: {
-        const char *p2 = (const char *)a1;
-        if (a0 == -100 && p2 && p2[0] == '/') {
-            char b3[PATH_MAX]; make_rel(b3, p2);
-            r[0] = (unsigned long long)raw6(SYS_faccessat2, g_rootfs_fd, (long)b3, (long)a2, (long)a3, (long)a4, (long)a5);
-            return;
+        long dirfd = (long)a0;
+        const char *path = (const char *)a1;
+        char translated[PATH_MAX];
+        if (dirfd == -100 && path && path[0] == '/' && !is_host_passthrough(path)) {
+            if (bind_map(path, translated)) {
+                path = translated;
+            } else {
+                make_rel(translated, path);
+                dirfd = g_rootfs_fd;
+                path = translated;
+            }
         }
-        r[0] = (unsigned long long)raw6(SYS_faccessat2, a0, (long)a1, (long)a2, (long)a3, (long)a4, (long)a5);
+        long result = raw6(SYS_faccessat2, dirfd, (long)path, (long)a2, (long)a3, 0, 0);
+        // On Android the outer filter can reject faccessat2. With matching IDs,
+        // AT_EACCESS and ordinary faccessat check the same Android permissions.
+        if (result == -1 /* EPERM */ || result == -38 /* ENOSYS */) {
+            long flags = (long)a3;
+            if (!flags || (flags == 0x200 /* AT_EACCESS */ &&
+                raw6(SYS_getuid, 0, 0, 0, 0, 0, 0) == raw6(SYS_geteuid, 0, 0, 0, 0, 0, 0) &&
+                raw6(SYS_getgid, 0, 0, 0, 0, 0, 0) == raw6(SYS_getegid, 0, 0, 0, 0, 0, 0))) {
+                result = raw6(SYS_faccessat, dirfd, (long)path, (long)a2, 0, 0, 0);
+            }
+        }
+        r[0] = (unsigned long long)result;
         return;
     }
     case SYS_openat2: {
@@ -3013,18 +3603,30 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     // symlinkat(target, newdirfd, linkpath)  —— target 是「链接内容」，不翻译；linkpath 要翻译
     case SYS_symlinkat: {
         const char *newp = (const char *)a2;
-        char b[PATH_MAX], hb[PATH_MAX];   // 单路径，独立缓冲无冲突
+        char b[PATH_MAX], hb[PATH_MAX], tb[PATH_MAX];   // 独立缓冲，见下方说明
+        // ★绝对目标必须相对化，否则内核按宿主根解析 → ENOENT（见 ldr_rel_target）。
+        //   symlinkat(target, newdirfd, linkpath)：target 在 a0，**不是 a1**
+        //   （a1 是 dirfd，取错就是拿 -100 当地址解引用 → SIGSEGV，实测立刻崩）。
+        const char *tp = (const char *)r[0];
+        if (ldr_rel_target(newp, tp, tb)) tp = tb;
         if ((long)(int)(unsigned int)a1 == -100 && newp && newp[0] == '/') {
             // 同样必须先查 bind（否则往 /dsh 等映射目录建链会落到 rootfs 里）
+            // 伪文件系统（/proc /dev /sys）原样透传，见 SYS_linkat 处说明。
+            if (dev_passthrough(newp)) {
+                r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)tp, -100, (long)newp, 0, 0, 0);
+                return;
+            }
             if (bind_map(newp, hb)) {
-                r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)r[0], -100, (long)hb, 0, 0, 0);
+                r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)tp, -100, (long)hb, 0, 0, 0);
                 return;
             }
             make_rel(b, newp);
-            r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)r[0], g_rootfs_fd, (long)b, 0, 0, 0);
+            r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)tp, g_rootfs_fd, (long)b, 0, 0, 0);
             return;
         }
-        r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)r[0], (long)a1, (long)a2, (long)a3, (long)a4, (long)a5);
+        // 相对 linkpath：由内核按 cwd 解析，但目标该不该相对化仍要判一次
+        // （guest cwd 与度 rel 目标是相对关系，绝对目标仍会落到宿主根）。
+        r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)tp, (long)a1, (long)a2, (long)a3, (long)a4, (long)a5);
         return;
     }
     // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
@@ -3038,12 +3640,80 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         char ob[PATH_MAX], nbuf[PATH_MAX], oh[PATH_MAX], nh[PATH_MAX];
         long ofd = a0, nfd = nf;
         int o_rel = 0, n_rel = 0;
+        // ★/proc /dev /sys 必须像 openat 那样**原样透传**（v1.7.17，真机 2026-11-20）。
+        //
+        //   漏掉这条时，任何「链接目标在伪文件系统里」的 linkat 都会被翻成 rootfs
+        //   相对路径，然后 ENOENT —— 父目录存在、权限全对，报错只有一句
+        //   No such file or directory，完全没有线索。
+        //
+        //   实测两个受害者：
+        //   1) apk（alpine 包管理器）下载 APKINDEX / 落名时走 io.c 的 O_TMPFILE 路线：
+        //      openat(cache_fd,".",O_TMPFILE) 拿到匿名 inode，落名靠
+        //      linkat(AT_FDCWD,"/proc/self/fd/<fd>",cache_fd,"APKINDEX.<hash>.tar.gz.tmp.<pid>")
+        //      -> 这里把 /proc/self/fd/N 翻成 rootfs 内相对路径 -> ENOENT
+        //      -> apk_ostream_to_file_safe 返回 -ENOENT
+        //      -> WARNING: ... APKINDEX.tar.gz: No such file or directory + 2 unavailable。
+        //      该报错文案里带的是**索引 URL**，极易被误判成网络/镜像问题；
+        //      而 apk update --no-cache 完全正常（它绕开 cache 目录，不走这条）。
+        //      同一路径也害得 apk 写数据库失败：apk_db_write_layers 用
+        //      apk_ostream_to_file 重写 installed / triggers / scripts.tar.gz，
+        //      全走 O_TMPFILE + linkat 落名 —— 于是包装进去了、索引写不进，
+        //      末尾只剩一句 "System state may be inconsistent: failed to write
+        //      database: No such file or directory"，且报错字符串里没有路径。
+        //   2) 容器内 ln /proc/self/fd/1 /tmp/x、ln /dev/null /tmp/y 同样 ENOENT。
+        // ★/proc/self/fd/N 当**源**时必须换成 fd + AT_EMPTY_PATH（v1.6.0-beta.27）。
+        //
+        //   实测（PLZ110 / Android 16 / aarch64，同一进程同一 fd）：
+        //     open("/proc/self/fd/7")   -> 成功
+        //     stat("/proc/self/fd/7")   -> 成功
+        //     readlink(同上)            -> "/tmp/ltd6/reg"
+        //     linkat(AT_FDCWD, 同上, dfd, "X1", AT_SYMLINK_FOLLOW) -> ENOENT
+        //     linkat(fd, "", dfd, "X1", AT_EMPTY_PATH)             -> 成功
+        //   即使**完全不翻译**、把 /proc/self/fd/N 原样交给内核（dev_passthrough
+        //   走的就是这条）也还是 ENOENT —— 宿主内核在这里不对 /proc 路径做符号
+        //   链解析。所以这不是"翻译错了"，而是"这条路在本机内核上不成立"。
+        //
+        //   受害者不是个别程序：apk 的 io.c 落名（O_TMPFILE + linkat）走它，
+        //   dpkg 的备份、任何 mktemp+link 的写法都走它。所以必须在这一层统一
+        //   改写，不能指望每个 guest 程序自己换成 fd 版 API。
+        //
+        //   失败就退回原来的翻译路径（保证不把新拒绝放大到旧行为上）。
+        long src_fd = -1;
+        if (a0 == -100 && op && op[0] == '/' && is_proc_self_fd(op)) {
+            const char *q = op + 6;              /* 跳过 "/proc/" */
+            int pid_ok = 1;
+            if (q[0] == 's' && q[1] == 'e' && q[2] == 'l' && q[3] == 'f') q += 4;
+            else {
+                if (*q < '0' || *q > '9') pid_ok = 0;
+                while (pid_ok && *q >= '0' && *q <= '9') q++;
+            }
+            if (pid_ok && q[0] == '/' && q[1] == 'f' && q[2] == 'd' && q[3] == '/') {
+                q += 4;
+                long v = 0; int got = 0;
+                while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; got = 1; }
+                if (got && *q == 0) src_fd = v;
+            }
+        }
+        if (src_fd >= 0) {
+            if (nf == -100 && np && np[0] == '/') {
+                if (dev_passthrough(np)) { /* 原样交给内核 */ }
+                else if (bind_map(np, nh)) { nfd = -100; np = nh; }
+                else { make_rel(nbuf, np); nfd = g_rootfs_fd; n_rel = 1; }
+            }
+            const char *tnp = n_rel ? nbuf : np;
+            long lfd_r = raw6(SYS_linkat, src_fd, (long)"", nfd, (long)tnp,
+                              0x1000 /*AT_EMPTY_PATH*/, 0);
+            if (lfd_r == 0) { r[0] = 0; return; }
+            /* 失败则落回下面的常规路径，报出真实的第二个错误 */
+        }
         if (a0 == -100 && op && op[0] == '/') {
-            if (bind_map(op, oh)) { ofd = -100; op = oh; }
+            if (dev_passthrough(op)) { /* 原样交给内核 */ }
+            else if (bind_map(op, oh)) { ofd = -100; op = oh; }
             else { make_rel(ob, op); ofd = g_rootfs_fd; o_rel = 1; }
         }
         if (nf == -100 && np && np[0] == '/') {
-            if (bind_map(np, nh)) { nfd = -100; np = nh; }
+            if (dev_passthrough(np)) { /* 原样交给内核 */ }
+            else if (bind_map(np, nh)) { nfd = -100; np = nh; }
             else { make_rel(nbuf, np); nfd = g_rootfs_fd; n_rel = 1; }
         }
         const char *use_op = o_rel ? ob : op;
@@ -3075,12 +3745,20 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         //   marker write failed: ENOENT: rename '/dsh/.android-plugin-health.json.tmp-15381'
         //   -> '/dsh/.android-plugin-health.json'
         // （临时文件被 openat 正确写到宿主 dsh-home，rename 却去 rootfs 里找）
+        // ★/proc /dev /sys 同样要**原样透传**（与 linkat / symlinkat 对齐）。
+        //   漏掉这条时，容器内 rename 一个伪文件系统路径会被翻成 rootfs 相对路径
+        //   -> ENOENT（父目录存在、权限全对，报错只有一句 No such file or
+        //   directory，没有任何线索）。aarch64 的 BPF 树同样 trap 了 renameat
+        //   （见 case SYS_renameat 的分发表），所以这条在 arm64 上也是活的，
+        //   不是 x86_64 专属缺口。
         if (a0 == -100 && op && op[0] == '/') {
-            if (bind_map(op, oh)) { ofd = -100; op = oh; }
+            if (dev_passthrough(op)) { /* 原样交给内核 */ }
+            else if (bind_map(op, oh)) { ofd = -100; op = oh; }
             else { make_rel(ob, op); ofd = g_rootfs_fd; o_rel = 1; }
         }
         if (nf == -100 && np && np[0] == '/') {
-            if (bind_map(np, nh)) { nfd = -100; np = nh; }
+            if (dev_passthrough(np)) { /* 原样交给内核 */ }
+            else if (bind_map(np, nh)) { nfd = -100; np = nh; }
             else { make_rel(nbuf, np); nfd = g_rootfs_fd; n_rel = 1; }
         }
         long rrr = raw6(nr, ofd,
@@ -3212,69 +3890,83 @@ static void install_filter(void) {
     static const struct sock_filter f[] = {
         // ★★★ 以下 cBPF 树由 tools/gen_bpf_tree.py 生成，勿手改。
         //  验证：python tools/verify_bpf_semantics.py <tree> <arch>
-        //  aarch64 那份与原实现逐字节一致（153 条）。
-        //  x86_64 是 213 条：多出 15 个「老式」路径 syscall
-        //  （open/stat/access/unlink…）—— aarch64 的通用 ABI 没有它们，
-        //  而 musl 在 x86_64 上会直接用，漏了就是「容器里看到宿主 /etc」。
+        //  aarch64 那份与原实现逐字节一致（153 条；生成器报 161 = 153 +
+        //  PRO 序言 8 条，本注释里的数字都是「树体」条数，两者差 8 属正常）。
+        //  x86_64 是 249 条：拦截的 syscall 从 33 个增到 57 个，多出 24 个
+        //  「老式」syscall。其中 18 个带路径（open/stat/access/unlink/mknod/utimes…）
+        //  —— aarch64 的通用 ABI 没有它们，而 musl 在 x86_64 上会直接用，漏了
+        //  就是「容器里看到宿主 /etc」。实测口径：`gen_bpf_tree.py` 两 arch
+        //  输出里出现的不同 SYS_* 名字数（x86_64 独有 24 个，aarch64 独有 0 个）。
+        //  ★2026-11-22：另外 6 个是**非路径**类 —— 它们被加进来不是为翻译路径，
+        //  而是因为 Android 给 App 装的那层 seccomp 只按号判、拦老号放新号：
+        //      pipe(22)→pipe2(293)、accept(43)→accept4(288)、
+        //      epoll_create(213)→epoll_create1(291)、eventfd(284)→eventfd2(290)、
+        //      inotify_init(253)→inotify_init1(294)、signalfd(282)→signalfd4(289)。
+        //  这些号的「等价翻译」逐条写在 handler 里，每条都附实测证据。
 #if defined(DSH_ARCH_AARCH64)
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, arch)),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
         BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_KILL_PROCESS),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, instruction_pointer) + 4),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, LOADER_BASE_HI, 154, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, LOADER_BASE_HI, 0, 1),
+        BPF_STMT(BPF_JMP|BPF_JA, 158),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_newfstatat, 3, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_newfstatat, 0, 71),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_newfstatat, 0, 75),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 150, 149),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_sendmsg, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendmsg, 0, 37),
-        BPF_STMT(BPF_JMP|BPF_JA, 147),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_renameat2, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_renameat2, 0, 21),
-        BPF_STMT(BPF_JMP|BPF_JA, 144),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_statx, 3, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_statx, 0, 13),
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 140, 139),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 154, 153),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_recvmsg, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_recvmsg, 0, 37),
+        BPF_STMT(BPF_JMP|BPF_JA, 151),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_execveat, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execveat, 0, 21),
+        BPF_STMT(BPF_JMP|BPF_JA, 148),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_clone3, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone3, 0, 12),
+        BPF_STMT(BPF_JMP|BPF_JA, 145),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_openat2, 3, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_openat2, 0, 8),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 136, 135),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 141, 140),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_faccessat2, 3, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_faccessat2, 0, 3),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 132, 131),
-        BPF_STMT(BPF_JMP|BPF_JA, 130),
-        BPF_STMT(BPF_JMP|BPF_JA, 129),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 137, 136),
+        BPF_STMT(BPF_JMP|BPF_JA, 135),
+        BPF_STMT(BPF_JMP|BPF_JA, 134),
+        BPF_STMT(BPF_JMP|BPF_JA, 133),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_statx, 3, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_statx, 0, 3),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 130, 129),
         BPF_STMT(BPF_JMP|BPF_JA, 128),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_execveat, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execveat, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 126),
-        BPF_STMT(BPF_JMP|BPF_JA, 124),
-        BPF_STMT(BPF_JMP|BPF_JA, 123),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_clone, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 113),
+        BPF_STMT(BPF_JMP|BPF_JA, 127),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_execve, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execve, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 118),
-        BPF_STMT(BPF_JMP|BPF_JA, 116),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execve, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 125),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_renameat2, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_renameat2, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 122),
+        BPF_STMT(BPF_JMP|BPF_JA, 120),
+        BPF_STMT(BPF_JMP|BPF_JA, 119),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_clone, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 109),
         BPF_STMT(BPF_JMP|BPF_JA, 115),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_recvmsg, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_recvmsg, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 113),
-        BPF_STMT(BPF_JMP|BPF_JA, 111),
-        BPF_STMT(BPF_JMP|BPF_JA, 110),
+        BPF_STMT(BPF_JMP|BPF_JA, 114),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_bind, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_bind, 0, 14),
-        BPF_STMT(BPF_JMP|BPF_JA, 108),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_bind, 0, 18),
+        BPF_STMT(BPF_JMP|BPF_JA, 112),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_sendto, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendto, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 105),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendto, 0, 10),
+        BPF_STMT(BPF_JMP|BPF_JA, 109),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_recvfrom, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_recvfrom, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 102),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_recvfrom, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 106),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_sendmsg, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendmsg, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 103),
+        BPF_STMT(BPF_JMP|BPF_JA, 101),
         BPF_STMT(BPF_JMP|BPF_JA, 100),
         BPF_STMT(BPF_JMP|BPF_JA, 99),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_connect, 2, 0),
@@ -3383,215 +4075,252 @@ static void install_filter(void) {
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, AUDIT_ARCH_X86_64, 1, 0),
         BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_KILL_PROCESS),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, instruction_pointer) + 4),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, LOADER_BASE_HI, 226, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, LOADER_BASE_HI, 0, 1),
+        BPF_STMT(BPF_JMP|BPF_JA, 262),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr)),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_chown, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_chown, 0, 115),
-        BPF_STMT(BPF_JMP|BPF_JA, 223),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_getpgrp, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_getpgrp, 0, 135),
+        BPF_STMT(BPF_JMP|BPF_JA, 259),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_unlinkat, 3, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_unlinkat, 0, 58),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_unlinkat, 0, 70),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 219, 218),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_faccessat, 3, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_faccessat, 0, 31),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 255, 254),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_signalfd, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_signalfd, 0, 33),
+        BPF_STMT(BPF_JMP|BPF_JA, 252),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_statx, 3, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_statx, 0, 17),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 215, 214),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_execveat, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execveat, 0, 17),
-        BPF_STMT(BPF_JMP|BPF_JA, 212),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 248, 247),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_openat2, 3, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_openat2, 0, 8),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 208, 207),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 244, 243),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_faccessat2, 3, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_faccessat2, 0, 3),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 204, 203),
-        BPF_STMT(BPF_JMP|BPF_JA, 202),
-        BPF_STMT(BPF_JMP|BPF_JA, 201),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_statx, 3, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_statx, 0, 3),
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 198, 197),
-        BPF_STMT(BPF_JMP|BPF_JA, 196),
-        BPF_STMT(BPF_JMP|BPF_JA, 195),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_utimensat, 3, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_utimensat, 0, 7),
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 192, 191),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 240, 239),
+        BPF_STMT(BPF_JMP|BPF_JA, 238),
+        BPF_STMT(BPF_JMP|BPF_JA, 237),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_clone3, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone3, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 235),
+        BPF_STMT(BPF_JMP|BPF_JA, 233),
+        BPF_STMT(BPF_JMP|BPF_JA, 232),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_renameat2, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_renameat2, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 189),
-        BPF_STMT(BPF_JMP|BPF_JA, 187),
-        BPF_STMT(BPF_JMP|BPF_JA, 186),
-        BPF_STMT(BPF_JMP|BPF_JA, 185),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_symlinkat, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_symlinkat, 0, 12),
-        BPF_STMT(BPF_JMP|BPF_JA, 183),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_renameat2, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 230),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_execveat, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execveat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 227),
+        BPF_STMT(BPF_JMP|BPF_JA, 225),
+        BPF_STMT(BPF_JMP|BPF_JA, 224),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_eventfd, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_eventfd, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 222),
+        BPF_STMT(BPF_JMP|BPF_JA, 220),
+        BPF_STMT(BPF_JMP|BPF_JA, 219),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_readlinkat, 3, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_readlinkat, 0, 8),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_readlinkat, 0, 18),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 179, 178),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 216, 215),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_faccessat, 3, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_faccessat, 0, 8),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 212, 211),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_utimensat, 3, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_utimensat, 0, 3),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 208, 207),
+        BPF_STMT(BPF_JMP|BPF_JA, 206),
+        BPF_STMT(BPF_JMP|BPF_JA, 205),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fchmodat, 3, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fchmodat, 0, 3),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 175, 174),
-        BPF_STMT(BPF_JMP|BPF_JA, 173),
-        BPF_STMT(BPF_JMP|BPF_JA, 172),
-        BPF_STMT(BPF_JMP|BPF_JA, 171),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_renameat, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_renameat, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 169),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 202, 201),
+        BPF_STMT(BPF_JMP|BPF_JA, 200),
+        BPF_STMT(BPF_JMP|BPF_JA, 199),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_linkat, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_linkat, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 166),
-        BPF_STMT(BPF_JMP|BPF_JA, 164),
-        BPF_STMT(BPF_JMP|BPF_JA, 163),
-        BPF_STMT(BPF_JMP|BPF_JA, 162),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_linkat, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 197),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_symlinkat, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_symlinkat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 194),
+        BPF_STMT(BPF_JMP|BPF_JA, 192),
+        BPF_STMT(BPF_JMP|BPF_JA, 191),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_renameat, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_renameat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 189),
+        BPF_STMT(BPF_JMP|BPF_JA, 187),
+        BPF_STMT(BPF_JMP|BPF_JA, 186),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_utimes, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_utimes, 0, 31),
-        BPF_STMT(BPF_JMP|BPF_JA, 160),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_utimes, 0, 35),
+        BPF_STMT(BPF_JMP|BPF_JA, 184),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mkdirat, 3, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mkdirat, 0, 18),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 156, 155),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 180, 179),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fchownat, 3, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fchownat, 0, 8),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 152, 151),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 176, 175),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_newfstatat, 3, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_newfstatat, 0, 3),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 148, 147),
-        BPF_STMT(BPF_JMP|BPF_JA, 146),
-        BPF_STMT(BPF_JMP|BPF_JA, 145),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 172, 171),
+        BPF_STMT(BPF_JMP|BPF_JA, 170),
+        BPF_STMT(BPF_JMP|BPF_JA, 169),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mknodat, 3, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mknodat, 0, 3),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 142, 141),
-        BPF_STMT(BPF_JMP|BPF_JA, 140),
-        BPF_STMT(BPF_JMP|BPF_JA, 139),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 166, 165),
+        BPF_STMT(BPF_JMP|BPF_JA, 164),
+        BPF_STMT(BPF_JMP|BPF_JA, 163),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_inotify_add_watch, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_inotify_add_watch, 0, 7),
-        BPF_STMT(BPF_JMP|BPF_JA, 137),
+        BPF_STMT(BPF_JMP|BPF_JA, 161),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_openat, 3, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_openat, 0, 3),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 133, 132),
-        BPF_STMT(BPF_JMP|BPF_JA, 131),
-        BPF_STMT(BPF_JMP|BPF_JA, 130),
-        BPF_STMT(BPF_JMP|BPF_JA, 129),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mknod, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mknod, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 127),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0xFFFFFF9C, 157, 156),
+        BPF_STMT(BPF_JMP|BPF_JA, 155),
+        BPF_STMT(BPF_JMP|BPF_JA, 154),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_inotify_init, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_inotify_init, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 152),
+        BPF_STMT(BPF_JMP|BPF_JA, 150),
+        BPF_STMT(BPF_JMP|BPF_JA, 149),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_statfs, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_statfs, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 124),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_statfs, 0, 14),
+        BPF_STMT(BPF_JMP|BPF_JA, 147),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_time, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_time, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 144),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_epoll_create, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_epoll_create, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 141),
+        BPF_STMT(BPF_JMP|BPF_JA, 139),
+        BPF_STMT(BPF_JMP|BPF_JA, 138),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fstatfs, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fstatfs, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 121),
-        BPF_STMT(BPF_JMP|BPF_JA, 119),
-        BPF_STMT(BPF_JMP|BPF_JA, 118),
-        BPF_STMT(BPF_JMP|BPF_JA, 117),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_lchown, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_lchown, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 115),
+        BPF_STMT(BPF_JMP|BPF_JA, 136),
+        BPF_STMT(BPF_JMP|BPF_JA, 134),
+        BPF_STMT(BPF_JMP|BPF_JA, 133),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_utime, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_utime, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 112),
-        BPF_STMT(BPF_JMP|BPF_JA, 110),
-        BPF_STMT(BPF_JMP|BPF_JA, 109),
-        BPF_STMT(BPF_JMP|BPF_JA, 108),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_utime, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 131),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mknod, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mknod, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 128),
+        BPF_STMT(BPF_JMP|BPF_JA, 126),
+        BPF_STMT(BPF_JMP|BPF_JA, 125),
+        BPF_STMT(BPF_JMP|BPF_JA, 124),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_clone, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone, 0, 50),
-        BPF_STMT(BPF_JMP|BPF_JA, 98),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mkdir, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mkdir, 0, 26),
-        BPF_STMT(BPF_JMP|BPF_JA, 103),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_unlink, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_unlink, 0, 14),
-        BPF_STMT(BPF_JMP|BPF_JA, 100),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone, 0, 58),
+        BPF_STMT(BPF_JMP|BPF_JA, 114),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rmdir, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rmdir, 0, 30),
+        BPF_STMT(BPF_JMP|BPF_JA, 119),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_readlink, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_readlink, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 97),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_readlink, 0, 14),
+        BPF_STMT(BPF_JMP|BPF_JA, 116),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_chown, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_chown, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 113),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_lchown, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_lchown, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 110),
+        BPF_STMT(BPF_JMP|BPF_JA, 108),
+        BPF_STMT(BPF_JMP|BPF_JA, 107),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_chmod, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_chmod, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 94),
-        BPF_STMT(BPF_JMP|BPF_JA, 92),
-        BPF_STMT(BPF_JMP|BPF_JA, 91),
+        BPF_STMT(BPF_JMP|BPF_JA, 105),
+        BPF_STMT(BPF_JMP|BPF_JA, 103),
+        BPF_STMT(BPF_JMP|BPF_JA, 102),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_unlink, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_unlink, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 100),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_symlink, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_symlink, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 89),
-        BPF_STMT(BPF_JMP|BPF_JA, 87),
-        BPF_STMT(BPF_JMP|BPF_JA, 86),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rmdir, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rmdir, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 84),
+        BPF_STMT(BPF_JMP|BPF_JA, 97),
+        BPF_STMT(BPF_JMP|BPF_JA, 95),
+        BPF_STMT(BPF_JMP|BPF_JA, 94),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_link, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_link, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 92),
+        BPF_STMT(BPF_JMP|BPF_JA, 90),
+        BPF_STMT(BPF_JMP|BPF_JA, 89),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_getcwd, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_getcwd, 0, 14),
+        BPF_STMT(BPF_JMP|BPF_JA, 87),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rename, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rename, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 84),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mkdir, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mkdir, 0, 2),
         BPF_STMT(BPF_JMP|BPF_JA, 81),
         BPF_STMT(BPF_JMP|BPF_JA, 79),
         BPF_STMT(BPF_JMP|BPF_JA, 78),
-        BPF_STMT(BPF_JMP|BPF_JA, 77),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_getcwd, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_getcwd, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 75),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_chdir, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_chdir, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 72),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rename, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rename, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 69),
-        BPF_STMT(BPF_JMP|BPF_JA, 67),
-        BPF_STMT(BPF_JMP|BPF_JA, 66),
-        BPF_STMT(BPF_JMP|BPF_JA, 65),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_chdir, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 76),
+        BPF_STMT(BPF_JMP|BPF_JA, 74),
+        BPF_STMT(BPF_JMP|BPF_JA, 73),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_execve, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execve, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 63),
+        BPF_STMT(BPF_JMP|BPF_JA, 71),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_truncate, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_truncate, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 60),
-        BPF_STMT(BPF_JMP|BPF_JA, 58),
-        BPF_STMT(BPF_JMP|BPF_JA, 57),
-        BPF_STMT(BPF_JMP|BPF_JA, 56),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_access, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_access, 0, 26),
-        BPF_STMT(BPF_JMP|BPF_JA, 54),
+        BPF_STMT(BPF_JMP|BPF_JA, 68),
+        BPF_STMT(BPF_JMP|BPF_JA, 66),
+        BPF_STMT(BPF_JMP|BPF_JA, 65),
+        BPF_STMT(BPF_JMP|BPF_JA, 64),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_pipe, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_pipe, 0, 30),
+        BPF_STMT(BPF_JMP|BPF_JA, 62),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_recvfrom, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_recvfrom, 0, 14),
-        BPF_STMT(BPF_JMP|BPF_JA, 51),
+        BPF_STMT(BPF_JMP|BPF_JA, 59),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_recvmsg, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_recvmsg, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 48),
+        BPF_STMT(BPF_JMP|BPF_JA, 56),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_bind, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_bind, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 45),
-        BPF_STMT(BPF_JMP|BPF_JA, 43),
-        BPF_STMT(BPF_JMP|BPF_JA, 42),
+        BPF_STMT(BPF_JMP|BPF_JA, 53),
+        BPF_STMT(BPF_JMP|BPF_JA, 51),
+        BPF_STMT(BPF_JMP|BPF_JA, 50),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_sendmsg, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendmsg, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 48),
+        BPF_STMT(BPF_JMP|BPF_JA, 46),
+        BPF_STMT(BPF_JMP|BPF_JA, 45),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_accept, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_accept, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 43),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_sendto, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendto, 0, 2),
         BPF_STMT(BPF_JMP|BPF_JA, 40),
         BPF_STMT(BPF_JMP|BPF_JA, 38),
         BPF_STMT(BPF_JMP|BPF_JA, 37),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_connect, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_connect, 0, 6),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_connect, 0, 2),
         BPF_STMT(BPF_JMP|BPF_JA, 35),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_sendto, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendto, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 33),
         BPF_STMT(BPF_JMP|BPF_JA, 32),
-        BPF_STMT(BPF_JMP|BPF_JA, 30),
-        BPF_STMT(BPF_JMP|BPF_JA, 29),
-        BPF_STMT(BPF_JMP|BPF_JA, 28),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_lstat, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_lstat, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 26),
-        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_sigaction, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_sigaction, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 23),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_lstat, 0, 14),
+        BPF_STMT(BPF_JMP|BPF_JA, 30),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_sigprocmask, 2, 0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_sigprocmask, 0, 2),
-        BPF_STMT(BPF_JMP|BPF_JA, 20),
-        BPF_STMT(BPF_JMP|BPF_JA, 18),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_sigprocmask, 0, 6),
+        BPF_STMT(BPF_JMP|BPF_JA, 27),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_access, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_access, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 24),
+        BPF_STMT(BPF_JMP|BPF_JA, 22),
+        BPF_STMT(BPF_JMP|BPF_JA, 21),
+        BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_sigaction, 2, 0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_sigaction, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 19),
         BPF_STMT(BPF_JMP|BPF_JA, 17),
         BPF_STMT(BPF_JMP|BPF_JA, 16),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_open, 2, 0),
@@ -3810,9 +4539,30 @@ static long resolve_guest_path(const char *gpath, char *out) {
     {
         char hp[PATH_MAX];
         if (bind_map(full, hp)) {
+            // ★bind 目录里的条目也必须真探测一次（v1.7.16，真机 2026-11-13）。
+            //
+            //   旧实现命中 bind 前缀后直接 return 0 并把 g_resolve_missing 清 0，
+            //   等于向调用方**断言这个路径一定存在**。但 bind_map 是纯前缀匹配、
+            //   从不 stat 宿主文件。
+            //
+            //   后果（决定性）：DSH_DEFAULT_PATH 首位就是 /eng/bin，而 /eng/bin 是
+            //   bind 挂载点（-m /eng:<宿主 engine 目录>）。裸名 exec 的 PATH 搜索
+            //   第一个候选是 /eng/bin/tar —— 该文件并不存在，却因 bind 命中被判
+            //   「存在」：轻量 preload 返回 0（而非 -ENOENT），execve 的 PATH 搜索链
+            //   就此断掉，进程直接进 reexec 分支，再于完整 preload 里失败：
+            //       REEXEC: preload FAIL      + exit_group(11)
+            //   dpkg 内部 fork 的 dpkg-split / tar 全挂在这一条上，表现为
+            //   subprocess dpkg-split returned error exit status 11。
+            //   而 PATH=/usr/bin:/bin tar（不含 /eng/bin）正常 —— 正是本缺陷的判据。
+            //
+            //   O_PATH 而不是 O_RDONLY：只需目录的可搜索权限，连 chmod 111 的
+            //   可执行文件也能探到，而 O_RDONLY 会 EACCES 造成假缺失。
+            long pfd = raw6(SYS_openat, -100 /*AT_FDCWD*/, (long)hp, 0x200000 /*O_PATH*/, 0, 0, 0);
+            if (pfd >= 0) raw6(SYS_close, pfd, 0, 0, 0, 0, 0);
             scopy_(out, full);
-            g_resolve_missing = 0;
-            return 0;
+            if (pfd >= 0) { g_resolve_missing = 0; return 0; }
+            g_resolve_missing = 1;
+            return -2;
         }
     }
     long _r = resolve_in_rootfs(full, out);
@@ -4011,6 +4761,7 @@ load_images:
     // ★interp 零拷贝：首次把 musl ld 直接 mmap 进固定区（只读、PRIVATE），
     //   fork 出的子进程继承该映射，省掉每次 exec 的 723KB memcpy（实测占单次
     //   exec 固定开销的 70%，1.1ms/9.8ms）。
+    ldr_stage("preload-interp-map");
     if (!g_interp_filemap_ok) {
         int ifd = (int)raw6(SYS_openat, -100, (long)g_interp_path, 0 /*O_RDONLY*/, 0, 0, 0);
         if (ifd < 0) {
@@ -4042,6 +4793,7 @@ load_images:
         long f = guest_open(g_interp_path, 0);
         if (f >= 0) g_interp_fd = (int)f;
     }
+    if (g_dbg) ldr_log2("preload: interp_fd=", (long)g_interp_fd, " guest_fd=", (long)g_guest_fd);
     {
         if (g_guest_fd >= 0) { raw6(SYS_close, g_guest_fd, 0,0,0,0,0); g_guest_fd = -1; }
         long f = guest_open(g_guest_path, 0);
@@ -4049,12 +4801,29 @@ load_images:
     }
 
     if (g_guest_buf) { raw6(SYS_munmap, (long)g_guest_buf, (long)g_guest_cap, 0,0,0,0); g_guest_buf = 0; g_guest_cap = 0; }
+    ldr_stage("preload-guest-map");
     {
         unsigned long glen2 = 0;
         unsigned char *gm = map_file(g_guest_path, &glen2);
         if (gm) { g_guest_buf = gm; g_guest_len = glen2; g_guest_cap = glen2; }
-        else if (read_into(g_guest_path, &g_guest_buf, &g_guest_cap, &g_guest_len) != 0) return -1;
+        else if (read_into(g_guest_path, &g_guest_buf, &g_guest_cap, &g_guest_len) != 0) {
+            if (g_dbg) {
+                ldr_puts("preload: guest path=");
+                ldr_puts(g_guest_path);
+                ldr_puts("\n");
+                long f = guest_open(g_guest_path, 0);
+                ldr_log2("preload: guest_open=", f, " rootfs_fd=", (long)g_rootfs_fd);
+                if (f >= 0) {
+                    unsigned char stbuf[256];
+                    ldr_log2("preload: fstat=", (long)raw6(SYS_fstat, f, (long)stbuf, 0,0,0,0),
+                             " size=", (long)*(unsigned long *)(stbuf + 48));
+                    raw6(SYS_close, f, 0, 0, 0, 0, 0);
+                }
+            }
+            return -1;
+        }
     }
+    ldr_stage("preload-done");
     return 0;
 }
 
@@ -4070,6 +4839,18 @@ int ldr_main(int argc, char **argv, char **envp) {
         ldr_puts("usage: dsh-alpine [-m g:h]... <rootfs> <interp> <guest> [args...]");
         return 2;
     }
+    // ★诊断开关与崩溃兜底**必须在最开头**就装好（issue #125）。
+    //
+    //   放在 rootfs 打开之后（原实现）的代价：最早期那几类失败
+    //   （rootfs 不存在 / stub 找不到 / interp 读不出来）发生时 g_dbg 还是 0，
+    //   于是 DSH_ALPINE_DEBUG=1 也一句话不打 —— 用户以为「DEBUG 没生效」，
+    //   实际是开关装得太晚。这里只依赖 envp，此时环境指针已经可用。
+    //
+    //   ⚠️ 必须直接扫 envp，**不能**用 env_has_()：env_has_ 读的是 g_env_store，
+    //   它要到 loader_preload() 才被填充，在这里求值恒 0 —— 这正是 #125 里
+    //   「开了 DEBUG 一个字节都没有」的直接原因。
+    g_dbg = envp_has_(envp, "DSH_ALPINE_DEBUG");
+    if (g_dbg) ldr_install_crash_handlers();
     g_force_container_path = 1;
     const char *rootfs = argv[base];
     scopy_(g_interp_path, argv[base + 1]);
@@ -4082,8 +4863,9 @@ int ldr_main(int argc, char **argv, char **envp) {
     //   留在低位的 rootfs fd 会被顶掉且 fstat 才发现，表现为「库文件 Permission denied」。
     { long hi = raw6(SYS_fcntl, g_rootfs_fd, 0 /*F_DUPFD*/, 1024, 0, 0, 0);
       if (hi >= 1024) { raw6(SYS_close, g_rootfs_fd, 0, 0, 0, 0, 0); g_rootfs_fd = (int)hi; } }
+    ldr_stage("find-stub");
     find_stub();
-    if (!g_stub_ip) return 4;
+    if (!g_stub_ip) { ldr_puts("LOADER: find_stub FAIL\n"); return 4; }
     // 记录 rootfs 的宿主真实路径（getcwd 前缀裁剪用）
     g_rootfs_host_len = 0;
     { const char *rp = rootfs; char *dp = g_rootfs_host;
@@ -4097,8 +4879,21 @@ int ldr_main(int argc, char **argv, char **envp) {
     // 被 "LOADER: rootfs_fd=1024 stub=0x..." 占掉两行 —— 用户打开终端看到的是
     // 调试噪声而不是提示符。只有排查问题（App 侧把 DSH_ALPINE_DEBUG 传进 envp）
     // 时才该出现。
-    const int dbg = env_has_("DSH_ALPINE_DEBUG");
-    if (dbg) ldr_log2("LOADER: rootfs_fd=", (long)g_rootfs_fd, " stub=0x", (long)g_stub_ip);
+    //
+    // ⚠️ 开关与 crash handler 已在 ldr_main 最开头装好（见那里的注释）：若等到
+    //   这里才设 g_dbg，那么「rootfs 打不开」「stub 找不到」这类**最早期**的失败
+    //   期间一句话都不会打，而现场报告里最需要的就是这一段。
+    const int dbg = g_dbg;
+    if (dbg) {
+        ldr_log2("LOADER: rootfs_fd=", (long)g_rootfs_fd, " stub=0x", (long)g_stub_ip);
+        ldr_puts("LOADER: argv interp=");
+        ldr_puts(argv[base + 1]);
+        ldr_puts("\n");
+        ldr_puts("LOADER: argv rootfs=");
+        ldr_puts(rootfs);
+        ldr_puts("\n");
+    }
+    ldr_stage("rootfs-open");
 
     // 父进程先预读（此时 TLS 是 bionic，libc 安全）
     {
@@ -4106,7 +4901,8 @@ int ldr_main(int argc, char **argv, char **envp) {
         gv[n++] = (char *)argv[base + 2];
         for (int i = base + 3; i < argc && n < 31; i++) gv[n++] = argv[i];
         gv[n] = 0;
-        if (loader_preload(argv[base + 2], gv, envp, 1) != 0) { ldr_puts("LOADER: preload FAIL"); return 5; }
+        ldr_stage("preload");
+        if (loader_preload(argv[base + 2], gv, envp, 1) != 0) { ldr_puts("LOADER: preload FAIL\n"); return 5; }
         if (dbg) ldr_log2("LOADER: preloaded interp=", (long)g_interp_len, " guest=", (long)g_guest_len);
     }
 
@@ -4116,7 +4912,9 @@ int ldr_main(int argc, char **argv, char **envp) {
     //   带 filter 的进程跑它必 Bad system call（实测 status=31）。
     //   实测：父 PR_GET_SECCOMP=2 / cleaner=0 / Adreno 840 硬件 GPU 可用。
     ldr_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    ldr_stage("install-filter");
     install_filter();
+    ldr_stage("jump-guest");
     child_run_raw(0);   // 直接在本进程加载（首次不计 execve）
     return 10;
 }

@@ -2,6 +2,7 @@ package app.dsh.runtime
 
 import android.content.Context
 import android.os.Build
+import android.os.Process
 import android.system.ErrnoException
 import android.system.Os
 import java.io.File
@@ -16,6 +17,7 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
 import java.nio.file.StandardOpenOption.WRITE
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
@@ -44,6 +46,8 @@ class RootfsStore internal constructor(
     private val fetch: (URL, Path) -> Unit = ::downloadRootfs,
     private val chmod: (Path, Int) -> Unit = ::chmodRootfs,
     private val assetStream: ((String) -> InputStream)? = null,
+    // Injected so JVM tests can run without android.os.Process (not mocked there).
+    private val uid: () -> Int = { Process.myUid() },
 ) {
     constructor(context: Context) : this(
         File(context.filesDir, "rootfs"),
@@ -52,6 +56,9 @@ class RootfsStore internal constructor(
         asset = ::bundledRootfsAsset,
         assetStream = { path -> context.assets.open(path) },
     )
+
+    private val identityChecked = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val helperChecked = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     fun root(distro: Distro): File = File(baseDir, distro.id)
 
@@ -63,6 +70,61 @@ class RootfsStore internal constructor(
             hasEntrypoints(directory, distro)
     }
 
+    // ★升级路径：已装好的 rootfs 不会再走 prepareRootfs，身份条目要单独补一次。
+    // 每个 distro 每个进程只做一次（一次 readLines + 可能的追加）。
+    fun ensureIdentity(distro: Distro) {
+        if (!identityChecked.add(distro.id)) return
+        val root = root(distro).toPath()
+        if (!installed(distro)) return
+        runCatching { writeIdentity(root, mutableMapOf(), uid().toString()) }
+    }
+
+    // ★把 pkg / dsh-exec 这类 shell 助手装进 rootfs（v0.1.22）。
+    //
+    // 每次启动都覆盖写：升级后的版本要能替换旧助手，而用户手改的副本本来
+    // 也不该当成配置保留。写失败不抛（rootfs 正在被别的进程用时也不该让
+    // 终端起不来），只尽力保证文件存在且可执行。
+    fun ensureHelpers(distro: Distro, assets: android.content.res.AssetManager) {
+        if (!helperChecked.add(distro.id)) return
+        if (!installed(distro)) return
+        val root = root(distro).toPath()
+        runCatching {
+            val bin = root.resolve("usr/local/bin")
+            if (!Files.isDirectory(bin, NOFOLLOW_LINKS)) Files.createDirectories(bin)
+            for (name in HELPER_SCRIPTS) {
+                installHelper(root, assets, bin.resolve(name), name)
+            }
+            // ★dpkg 跑 postinst 时把 PATH 重置成 /usr/sbin:/usr/bin:/sbin:/bin，
+            //   所以 /usr/local/bin 里的 shim 根本不会被找到（实测 openssh-client
+            //   仍然报 "Only root may add a user or group"）。真正要换的是 /usr/sbin
+            //   里的原件：备份成 <name>.real，把 shim 放到原位置。
+            if (distro == Distro.UBUNTU) {
+                for (name in listOf("adduser", "addgroup", "chgrp")) {
+                    // adduser/addgroup live in /usr/sbin, chgrp in /usr/bin.
+                    val dirName = if (name == "chgrp") "usr/bin" else "usr/sbin"
+                    val real = root.resolve(dirName + "/" + name)
+                    val backup = root.resolve(dirName + "/" + name + ".real")
+                    // /usr/sbin/addgroup is a **symlink** to adduser on Ubuntu, so the
+                    // check must follow neither links nor assume a regular file: move
+                    // whatever is there (link included) and put a real file in place.
+                    if (Files.exists(real, NOFOLLOW_LINKS) && !Files.exists(backup, NOFOLLOW_LINKS)) {
+                        Files.move(real, backup)
+                    }
+                    if (Files.exists(backup, NOFOLLOW_LINKS)) installHelper(root, assets, real, name)
+                }
+            }
+            Files.createDirectories(root.resolve("var/lib/dsh/bridge"))
+        }
+    }
+
+    private fun installHelper(
+        root: Path, assets: android.content.res.AssetManager, path: Path, name: String,
+    ) {
+        assets.open("shell/" + name).use { src ->
+            Files.newOutputStream(path, CREATE, WRITE, TRUNCATE_EXISTING).use { src.copyTo(it) }
+        }
+        Os.chmod(path.toString(), 0x1ed) // 0755
+    }
     fun install(distro: Distro, progress: (String) -> Unit): File = synchronized(INSTALL_MUTEX) {
         val base = baseDir.toPath()
         Files.createDirectories(base)
@@ -94,7 +156,7 @@ class RootfsStore internal constructor(
             Files.delete(archive)
 
             progress("Preparing ${distro.label}")
-            prepareRootfs(stage, distro, modes)
+            prepareRootfs(stage, distro, modes, uid().toString())
             if (!hasEntrypoints(stage, distro)) {
                 throw IOException("Rootfs is missing /bin/sh or ${distro.interpreter(abi)}")
             }
@@ -373,7 +435,7 @@ private fun ensureDirectory(root: Path, path: Path, modes: MutableMap<Path, Int>
     modes.putIfAbsent(path, MODE_DIRECTORY)
 }
 
-private fun prepareRootfs(root: Path, distro: Distro, modes: MutableMap<Path, Int>) {
+private fun prepareRootfs(root: Path, distro: Distro, modes: MutableMap<Path, Int>, uid: String) {
     for ((name, mode) in listOf("dev/shm" to MODE_MASK, "tmp" to MODE_MASK, "root" to MODE_PRIVATE)) {
         val path = root.resolve(name)
         ensureDirectory(root, path, modes)
@@ -397,6 +459,50 @@ private fun prepareRootfs(root: Path, distro: Distro, modes: MutableMap<Path, In
             "APT::Sandbox::User \"\";\nAcquire::ForceIPv4 \"true\";\nDPkg::Options {\"--force-not-root\";};\n",
         )
     }
+    writeIdentity(root, modes, uid)
+}
+
+// ★给 guest 补上「当前 uid 是谁」的身份条目（v0.1.22，模拟器 2026-12-05 取证）。
+//
+// 症状：切到 Ubuntu 后提示符是 `I have no name!@localhost:~$`，开屏刷 5 条
+//   `/usr/bin/groups: cannot find name for group ID 10218/3003/9997/20218/50218`，
+//   `whoami` 直接报 cannot find name for user ID 10218。
+//
+// 原因：guest 进程以 Android 应用 UID（10xxx）运行，而 rootfs 的 /etc/passwd
+//   里只有 root 与系统账号。bash 取不到用户名就退化成 "I have no name!"，
+//   groups/whoami 跟着报错，装包脚本里任何 `id -u`/`getent` 判断也会失真。
+//
+// 修法：把当前 uid/gid 的条目**追加**到 passwd/group 末尾（root 仍是第一条，
+//   避免影响 uid 0 的匹配）。名字沿用 GuestRuntime.env 里的 USER=dsh。
+//
+// 幂等：已经存在同 uid 的条目就不再追加 —— 升级后的版本会对既有 rootfs
+//   再跑一次 prepareRootfs。
+internal fun writeIdentity(root: Path, modes: MutableMap<Path, Int>, uid: String) {
+    // The app UID is also its primary GID on Android, so one value serves both files.
+    val gid = uid
+    appendIdentity(root, "etc/passwd", modes, "dsh:x:" + uid + ":" + gid + ":DSH runtime:/root:/bin/bash", uid)
+    appendIdentity(root, "etc/group", modes, "dsh:x:" + gid + ":", gid)
+}
+
+private fun appendIdentity(
+    root: Path,
+    name: String,
+    modes: MutableMap<Path, Int>,
+    entry: String,
+    id: String,
+) {
+    val path = root.resolve(name)
+    val current = if (Files.isRegularFile(path, NOFOLLOW_LINKS)) {
+        Files.readAllLines(path, Charsets.UTF_8)
+    } else {
+        emptyList()
+    }
+    if (current.any { it.split(':').getOrNull(2) == id }) return
+    ensureDirectory(root, path.parent, modes)
+    val lines = if (current.isEmpty()) listOf(entry) else current + entry
+    Files.deleteIfExists(path)
+    Files.write(path, (lines.joinToString("\n") + "\n").toByteArray(Charsets.UTF_8), CREATE_NEW, WRITE)
+    modes[path] = MODE_CONFIG
 }
 
 private fun chmodRootfs(path: Path, mode: Int) {
@@ -406,3 +512,4 @@ private fun chmodRootfs(path: Path, mode: Int) {
         throw IOException("Cannot chmod $path", failure)
     }
 }
+internal val HELPER_SCRIPTS = listOf("pkg", "dsh-exec", "adduser", "addgroup", "chgrp")

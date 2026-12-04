@@ -50,6 +50,29 @@ class McpToolsTest {
     }
 
     @Test
+    fun terminalCommandsMustBeGuestAbsolutePath() {
+        val hostShaped = captureFailure { McpTools.requireGuestCommand("c:/program files/git/usr/bin/sh") }
+        assertTrue("unexpected: $hostShaped", hostShaped.contains("absolute path"))
+        val relative = captureFailure { McpTools.requireGuestCommand("bin/sh") }
+        assertTrue("unexpected: $relative", relative.contains("absolute path"))
+        val backslashes = captureFailure { McpTools.requireGuestCommand("/root\\sh") }
+        assertTrue("unexpected: $backslashes", backslashes.contains("'/' separators"))
+
+        McpTools.requireGuestCommand("/bin/sh")
+        McpTools.requireGuestCommand("/usr/bin/env")
+    }
+
+    @Test
+    fun preloadFailureExplainsHostPathMismatch() {
+        val plain = McpTools.describeFailure("LOADER: preload FAIL\n", "/bin/sh")
+        assertTrue(plain.contains("preload FAIL"))
+
+        val hinted = McpTools.describeFailure("LOADER: preload FAIL\n", "c:/tools/sh")
+        assertTrue("missing hint: $hinted", hinted.contains("[hint]"))
+        assertTrue("missing path: $hinted", hinted.contains("c:/tools/sh"))
+    }
+
+    @Test
     fun guestPathReturnsTheResolvedTargetForExistingFiles() {
         val root = Files.createTempDirectory("mcp-tools-root")
         Files.createDirectories(root.resolve("root"))

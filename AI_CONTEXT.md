@@ -340,3 +340,40 @@
 - 上述推测未验证；本轮没有改代码（`McpTools` 未改动），也没有拿到 loader 内部的失败点（需要给 loader 加诊断输出或抓 `strace`）。
 - 真机上的桌面启动、LAN 模式、长稳测试均未做。
 
+
+## 2026-12-05 · 更正：`terminal_exec preload FAIL` 是测试脚本路径转义，不是 App 缺陷
+
+### 结论更正
+
+上一节记录的「命令跑几次后全部 `LOADER: preload FAIL`」**结论错误**，现予推翻：
+
+- 真实原因：宿主机 Git Bash（MSYS）会把命令行/文本里的 `/bin/sh` 自动转换成
+  `c:/program files/git/usr/bin/sh`。我用于发 MCP 请求的 JSON 载荷因此被写坏，
+  guest 里当然找不到这个路径，loader 如实报 `preload FAIL`。
+- 铁证：把当时写到磁盘的载荷 `cat` 出来，内容是
+  `{"command":"c:/program files/git/usr/bin/sh", ...}` —— 我发出去的从来不是 `/bin/sh`。
+- 修正做法：发送前把 JSON 编码成 hex 落盘、再用 `xxd -r -p` 解码，绕开所有路径转换。
+
+### 修正后的实测（同一 APK、同一设备）
+
+- 模拟器 `emulator-5554`（x86_64）：连续 5 次 `/bin/sh -c 'echo run-N; uname -m'` 全部 `exit=0`，输出 `run-N\nx86_64`。
+- 真机 `PLZ110`（arm64）：`uname -srm` → `Linux 6.12.38-android16-...`；连续 5 次 `echo phone-N` 全部 `exit=0`；
+  `apk info | wc -l` → `16`；`echo hello | tr a-z A-Z` → `HELLO`；`exit 42` → `exit_code=42`；
+  `ls /` → `bin dev etc home lib media mnt opt proc root run sbin srv sys tmp usr var`。
+- 结论：`terminal_exec` 在真机与模拟器上都**正常工作**，此前所谓"跑几次就废"不存在。
+
+### 顺带加固（真实改进，已通过负对照）
+
+- `McpTools.requireGuestCommand()`：`command` 必须是 guest 内绝对路径且用 `/` 分隔，
+  否则直接返回明确错误，而不是让 loader 抛一句看不懂的 `preload FAIL`。
+- `McpTools.describeFailure()`：若 stderr 含 `preload FAIL` 且命令不是绝对路径，
+  追加 `[hint] the host path does not exist inside the guest rootfs ...`。
+- 新增用例 `terminalCommandsMustBeGuestAbsolutePath` / `preloadFailureExplainsHostPathMismatch`；
+  **负对照**：把 `requireGuestCommand` 改成直接 return 后，该用例确实 FAILED，还原后复绿。
+- 当前测试：`tests=35 failures=0 errors=0 skipped=2`。
+
+### 教训（写给后续接手者）
+
+- 在 Windows + Git Bash 下调试 MCP/HTTP，**不要**把含 `/bin/...` 的 JSON 直接内联进命令；
+  用 hex/base64 落盘再解码。否则会把宿主的路径转换误判成设备侧缺陷。
+

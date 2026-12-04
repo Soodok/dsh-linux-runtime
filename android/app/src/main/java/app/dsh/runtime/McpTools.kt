@@ -43,6 +43,7 @@ class McpTools(
         val distro = distro(arguments)
         val command = arguments.optString("command").takeIf(String::isNotBlank)
             ?: throw IllegalArgumentException("command is required")
+        requireGuestCommand(command)
         val args = arguments.optJSONArray("args")?.let(::strings) ?: emptyList()
         val timeout = arguments.optLong("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
             .coerceIn(1, MAX_TIMEOUT_SECONDS)
@@ -74,12 +75,13 @@ class McpTools(
         val out = stdout.result()
         val err = stderr.result()
         closeQuietly(process)
+        val hint = describeFailure(err.text, command)
         return toolResult(
             out.text,
             JSONObject()
                 .put("exit_code", process.exitValue())
                 .put("stdout", out.text)
-                .put("stderr", err.text)
+                .put("stderr", hint)
                 .put("truncated", out.truncated || err.truncated)
                 .put("timed_out", false),
         )
@@ -222,6 +224,28 @@ class McpTools(
         const val DEFAULT_FILE_MODE = 0b110100100
         const val MAX_FILE_MODE = 0b111111111
         const val MAX_OUTPUT_BYTES = 64 * 1024
+
+        /**
+         * The loader only accepts guest-absolute paths. A relative name, or a host path that a
+         * shell wrapper rewrote (e.g. `c:/program files/git/usr/bin/sh`), resolves to nothing and
+         * surfaces as the loader's bare "preload FAIL", which reads exactly like a broken runtime.
+         */
+        fun requireGuestCommand(command: String) {
+            require(command.startsWith('/')) {
+                "command must be an absolute path inside the guest rootfs (got: $command)"
+            }
+            require(!command.contains('\\')) {
+                "command must use '/' separators inside the guest rootfs (got: $command)"
+            }
+        }
+
+        /** Appends an actionable hint when the loader could not find the guest executable. */
+        fun describeFailure(stderr: String, command: String): String {
+            if (!stderr.contains("preload FAIL") || command.startsWith('/')) return stderr
+            return stderr +
+                "[hint] the host path does not exist inside the guest rootfs; pass a guest-absolute " +
+                "path such as /bin/sh (got: $command)\n"
+        }
         private const val DRAIN_TIMEOUT_MS = 2_000L
         private const val MAX_DESCENDANTS = 64
 

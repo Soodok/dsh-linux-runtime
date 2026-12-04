@@ -64,12 +64,12 @@ class McpToolsTest {
 
     @Test
     fun preloadFailureExplainsHostPathMismatch() {
-        val plain = McpTools.describeFailure("LOADER: preload FAIL\n", "/bin/sh")
-        assertTrue(plain.contains("preload FAIL"))
+        val untouched = McpTools.describeFailure("plain failure\n", "/bin/sh")
+        assertEquals("plain failure\n", untouched)
 
-        val hinted = McpTools.describeFailure("LOADER: preload FAIL\n", "c:/tools/sh")
+        val hinted = McpTools.describeFailure("LOADER: preload FAIL\n", "/opt/missing")
         assertTrue("missing hint: $hinted", hinted.contains("[hint]"))
-        assertTrue("missing path: $hinted", hinted.contains("c:/tools/sh"))
+        assertTrue("missing path: $hinted", hinted.contains("/opt/missing"))
     }
 
     @Test

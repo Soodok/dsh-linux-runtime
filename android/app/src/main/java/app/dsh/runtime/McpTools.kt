@@ -241,10 +241,10 @@ class McpTools(
 
         /** Appends an actionable hint when the loader could not find the guest executable. */
         fun describeFailure(stderr: String, command: String): String {
-            if (!stderr.contains("preload FAIL") || command.startsWith('/')) return stderr
+            if (!stderr.contains("preload FAIL")) return stderr
             return stderr +
-                "[hint] the host path does not exist inside the guest rootfs; pass a guest-absolute " +
-                "path such as /bin/sh (got: $command)\n"
+                "[hint] the guest executable could not be opened; check that the path exists inside " +
+                "the selected rootfs and is not a host path (got: $command)\n"
         }
         private const val DRAIN_TIMEOUT_MS = 2_000L
         private const val MAX_DESCENDANTS = 64

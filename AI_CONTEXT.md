@@ -377,3 +377,18 @@
 - 在 Windows + Git Bash 下调试 MCP/HTTP，**不要**把含 `/bin/...` 的 JSON 直接内联进命令；
   用 hex/base64 落盘再解码。否则会把宿主的路径转换误判成设备侧缺陷。
 
+
+### 补记：0.1.21 最终产物与验证边界
+
+- 最终 APK：`dist/dsh-linux-runtime-0.1.21-debug.apk`，72425472 字节，哈希以 `dist/SHA256SUMS.txt` 为准（`sha256sum -c` 通过）。
+- 全量门禁：JVM `tests=35 failures=0 errors=0 skipped=2`；`ApkContentsTest` / `MainActivityCompactModeTest` / `TerminalPaneToolbarTest` 全过；`git diff --check` 无输出。
+- 模拟器复验（x86_64，最终包）：` /bin/sh -c 'echo ok-N'` 连续 3 次 `exit=0`；
+  不存在的 guest 路径 `/opt/nope` → `exit=5` 且 stderr 附带
+  `[hint] the guest executable could not be opened; check that the path exists inside ...`；
+  伪造的宿主路径 `c:/program files/git/usr/bin/sh` → 工具层直接拒绝，
+  报 `command must be an absolute path inside the guest rootfs (got: ...)`，不再落到 loader。
+- 真机（PLZ110）复验：最终包安装成功；此前用 hex 安全载荷已验证连续 5 次命令 `exit=0`、
+  `apk info`/`tr`/`exit 42`/`ls /` 均正常。装最终包后设备被用户接管（前台切到 Telegram/微信，
+  息屏），按团队规则**停手不再操作该设备**，因此最终包的手机端复跑留作待办。
+- 未验证：最终 APK 在真机上的命令复跑（仅差一次重装后的复测）；桌面启动与局域网真机互访。
+

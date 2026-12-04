@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_mcp_short">MCP 服务</string>
+    <string name="shortcut_mcp_long">启动或关闭 MCP 服务</string>
+    <string name="shortcut_terminal_short">终端</string>
+    <string name="shortcut_terminal_long">打开 Alpine 终端</string>
+    <string name="shortcut_desktop_short">桌面</string>
+    <string name="shortcut_desktop_long">打开 Linux 桌面</string>
+</resources>

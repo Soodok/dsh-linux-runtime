@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="mcp"
+        android:enabled="true"
+        android:icon="@drawable/ic_runtime"
+        android:shortcutShortLabel="@string/shortcut_mcp_short"
+        android:shortcutLongLabel="@string/shortcut_mcp_long">
+        <intent
+            android:action="app.dsh.runtime.action.OPEN_MCP"
+            android:targetPackage="app.dsh.runtime"
+            android:targetClass="app.dsh.runtime.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="terminal"
+        android:enabled="true"
+        android:icon="@drawable/ic_runtime"
+        android:shortcutShortLabel="@string/shortcut_terminal_short"
+        android:shortcutLongLabel="@string/shortcut_terminal_long">
+        <intent
+            android:action="app.dsh.runtime.action.OPEN_TERMINAL"
+            android:targetPackage="app.dsh.runtime"
+            android:targetClass="app.dsh.runtime.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="desktop"
+        android:enabled="true"
+        android:icon="@drawable/ic_runtime"
+        android:shortcutShortLabel="@string/shortcut_desktop_short"
+        android:shortcutLongLabel="@string/shortcut_desktop_long">
+        <intent
+            android:action="app.dsh.runtime.action.OPEN_DESKTOP"
+            android:targetPackage="app.dsh.runtime"
+            android:targetClass="app.dsh.runtime.MainActivity" />
+    </shortcut>
+</shortcuts>

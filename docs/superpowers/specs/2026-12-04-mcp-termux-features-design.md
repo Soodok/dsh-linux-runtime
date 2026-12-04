@@ -124,7 +124,15 @@ MCP 对话框提供：
 - token 显示、复制和重新生成。
 - 启动、重启、停止按钮。
 
-状态栏通知是后台服务的可见入口。桌面入口继续使用现有应用内桌面视图，并允许 MCP 工具启动和停止后台桌面会话。第一版不创建 Android Launcher 动态快捷方式，避免增加与现有极简终端入口无关的持久化 UI。
+状态栏通知是后台服务的可见入口：通知渠道 `dsh_mcp_status` 使用
+`IMPORTANCE_DEFAULT`（`IMPORTANCE_LOW` 会把常驻通知归入系统「静默」分组，实际不可见），
+并附带 `Stop` 操作和回到 MCP 对话框的 content intent。Android 13 及以上在首次启动
+服务时请求 `POST_NOTIFICATIONS`。
+
+桌面入口继续使用现有应用内桌面视图，并允许 MCP 工具启动和停止后台桌面会话。
+第二版补充三条**静态** Launcher 快捷方式（`res/xml/shortcuts.xml`）：启动或关闭
+MCP 服务、打开 Alpine 终端、打开 Linux 桌面。它们复用 `MainActivity` 的三个 action
+intent，不新增 activity，也不做动态快捷方式的持久化 UI。
 
 ## 组件和文件
 

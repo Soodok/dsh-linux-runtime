@@ -5,3 +5,11 @@
 *.o
 *.tmp
 _glout/
+/android/.gradle/
+/android/.kotlin/
+/android/local.properties
+/android/app/build/
+
+# 内置 rootfs 是 APK 的运行时依赖，必须入库（单个文件最大约 33 MB）。
+# dist/ 下的分发包属于构建产物，不入库；哈希清单入库。
+/dist/*.apk

@@ -66,6 +66,29 @@ JNIEXPORT jlong JNICALL Java_app_dsh_runtime_Pty_open(
         if (child == 0) {
             if (prctl(PR_SET_PDEATHSIG, SIGHUP) != 0 || getppid() != parent) _exit(125);
             close_inherited_fds();
+            // ★忽略 SIGTTOU（v0.1.23，模拟器 PTY 实测）。
+            //
+            // 症状：交互 shell 里任何子命令执行后立刻显示 [1]+ Stopped，
+            //   之后输入只回显不执行，终端等于不能用了。
+            //
+            // 取证（模拟器 x86_64，最终包）：
+            //   - 被停进程的 /proc/<pid>/syscall 是
+            //       16 0xff 0x5410 ...      -> ioctl(fd, TIOCSPGRP)
+            //     而 /proc/<pid>/wchan 是 do_signal_stop；
+            //   - ps 显示 bash 自身 S<s+（前台），子作业 T<（已停）；
+            //   - 在同一会话里先 trap 掉 TTOU 再执行命令，ls /sdcard、ls /usr
+            //     全部正常，且不再出现 Stopped。
+            // 结论：作业在把前台进程组交还给 shell（tcsetpgrp -> TIOCSPGRP）时
+            //   收到 SIGTTOU 而停止。原因是本 runtime 里 guest 进程组/会话关系
+            //   与最终 PTY 不完全一致（loader 隔着 re-exec 与 fork），
+            //   内核判定它属于「后台进程组」。
+            //
+            // 修法：PTY 的 shell 启动时忽略 SIGTTOU。忽略态会被 fork/exec 继承，
+            //   等价于用户手打 trap 忽略 TTOU，但不需要用户知道这件事。
+            //   只影响「后台进程组写终端」这一种情况 —— 本 runtime 的前台语义
+            //   完全由 App 决定，这个保护没有实际价值，忽略它是安全的。
+            //   SIGTTIN 不忽略：那会把「读终端」变成 EIO，反而让 read 行为变形。
+            signal(SIGTTOU, SIG_IGN);
             if (chdir(cwd) != 0) _exit(125);
             execve(argv[0], argv, envp);
             _exit(127);

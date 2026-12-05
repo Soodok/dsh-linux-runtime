@@ -3,11 +3,23 @@ html, body {
     height: 100%;
     margin: 0;
     overflow: hidden;
-    background: #101513;
+    background: #000000;
+    /* Termux 的终端区域贴边、无内边距，字符直接落到屏幕边缘。 */
+    -webkit-text-size-adjust: 100%;
 }
 
 #terminal {
     box-sizing: border-box;
     height: 100%;
-    padding: 6px 4px 2px;
+    padding: 2px 0 0 2px;
+    background: #000000;
 }
+
+/* 细滚动条，避免 xterm 默认那根白色粗条破坏观感。 */
+.xterm .xterm-viewport {
+    scrollbar-width: thin;
+    scrollbar-color: #3a3a3a #000000;
+}
+.xterm .xterm-viewport::-webkit-scrollbar { width: 6px; }
+.xterm .xterm-viewport::-webkit-scrollbar-track { background: #000000; }
+.xterm .xterm-viewport::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 3px; }

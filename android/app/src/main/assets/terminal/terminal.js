@@ -1,12 +1,54 @@
 "use strict";
 
 const area = document.getElementById("terminal");
+
+// Termux 的观感源自三件事：等宽字体（含明显区分 0/O、1/l/I 的字形）、
+// 偏暗的纯色背景 + 高对比前景、以及按 ANSI 顺序定义的 16 色面板。
+// 这里照抄这三条，避免 xterm 默认配色那种「网页终端」的塑料感。
+const FONT_STACK = [
+    '"JetBrains Mono"',
+    '"Fira Code"',
+    '"Roboto Mono"',
+    '"Droid Sans Mono"',
+    '"DejaVu Sans Mono"',
+    'monospace',
+].join(", ");
+
 const term = new Terminal({
-    fontFamily: "monospace",
+    fontFamily: FONT_STACK,
     fontSize: 14,
+    fontWeight: "400",
+    fontWeightBold: "700",
+    lineHeight: 1.15,
+    letterSpacing: 0,
     cursorBlink: true,
-    scrollback: 2000,
-    theme: { background: "#101513", foreground: "#e7eeeb", cursor: "#82dcbb" }
+    cursorStyle: "bar",
+    scrollback: 5000,
+    allowProposedApi: true,
+    drawBoldTextInBrightColors: true,
+    theme: {
+        background: "#000000",
+        foreground: "#e5e5e5",
+        cursor: "#e5e5e5",
+        cursorAccent: "#000000",
+        selectionBackground: "#3a3a3a",
+        black: "#000000",
+        red: "#cd0000",
+        green: "#00cd00",
+        yellow: "#cdcd00",
+        blue: "#5c5cff",
+        magenta: "#cd00cd",
+        cyan: "#00cdcd",
+        white: "#e5e5e5",
+        brightBlack: "#7f7f7f",
+        brightRed: "#ff0000",
+        brightGreen: "#00ff00",
+        brightYellow: "#ffff00",
+        brightBlue: "#5c5cff",
+        brightMagenta: "#ff00ff",
+        brightCyan: "#00ffff",
+        brightWhite: "#ffffff",
+    },
 });
 const fit = new FitAddon.FitAddon();
 let session = 0;

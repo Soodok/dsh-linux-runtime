@@ -237,6 +237,33 @@ static int ldr_sigaction_sigsys(void (*h)(int, void *, void *)) {
     return (int)raw6(SYS_rt_sigaction /*SYS_rt_sigaction*/, 31 /*SIGSYS*/, (long)sa, 0, 8, 0, 0);
 }
 
+// ★忽略 TTY 作业控制类信号（v0.1.23）。
+//
+// 症状：交互终端里执行任何外部命令后出现 `[1]+ Stopped`，此后输入只回显不执行。
+//
+// 取证（模拟器 x86_64 最终包）：被停进程 /proc/<pid>/syscall 是
+//   16(ioctl) 0x5410(TIOCSPGRP)，/proc/<pid>/wchan 是 do_signal_stop
+//   → 作业在把前台进程组交还 shell 时收到 SIGTTOU 而停止。
+//   ps 里 shell 是 S<s+、作业是 T<；同一会话 `set +m` 后连续 18 条外部命令
+//   0 次 Stopped（但 bash 的 -i 会重新打开 monitor，profile 里设不住）。
+//
+// 为什么在 loader 里做、而不是只改 PTY 启动处：bash 会为作业重置信号处置，
+//   只设一次不足以覆盖后续 fork；这里同时做两件事 ——
+//   (1) loader 启动时把这三个信号设成 SIG_IGN（忽略态由 fork/exec 继承）；
+//   (2) 拦住 guest 对这三个信号的 rt_sigaction，直接回 0，不让它改回默认。
+// 与 SIGSYS 的处理方式同源（见 rt_sigaction 分支里的说明）。
+// 代价：Ctrl-Z 不再挂起作业。本 runtime 没有真正的终端前台语义，
+//   用户要停就关终端，这个交换是值得的。
+// 信号号在 x86_64 与 aarch64 上一致：TSTP=20 TTIN=21 TTOU=22。
+static void ldr_ignore_job_signals(void) {
+    char sa[256];
+    ldr_memset(sa, 0, sizeof(sa));
+    *(unsigned long *)(sa + 0) = 1UL;   // SIG_IGN
+    raw6(SYS_rt_sigaction, 20 /*SIGTSTP*/, (long)sa, 0, 8, 0, 0);
+    raw6(SYS_rt_sigaction, 21 /*SIGTTIN*/, (long)sa, 0, 8, 0, 0);
+    raw6(SYS_rt_sigaction, 22 /*SIGTTOU*/, (long)sa, 0, 8, 0, 0);
+}
+
 #define PR_SET_NO_NEW_PRIVS 38
 #define PR_GET_SECCOMP 21
 static int ldr_prctl(int op, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5) {
@@ -3450,6 +3477,10 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     //   终止进程（exit 159 Bad system call），我的 handler 再也不会被调用。
     //   同样严禁把 SIGSYS 加入阻塞掩码（TRAP 遇阻塞 SIGSYS 同样是 kill）。
     case SYS_rt_sigaction: {
+        // ★TSTP/TTIN/TTOU 一律静默拒绝（见 ldr_ignore_job_signals）。
+        //   guest 以为设置成功，实际处置一直是 SIG_IGN —— 否则 bash 作业收尾时
+        //   的 tcsetpgrp 会被 SIGTTOU 停住，终端在第一条外部命令之后就废了。
+        if (a0 == 20 || a0 == 21 || a0 == 22) { r[0] = 0; return; }
         long signo = (long)(int)(unsigned int)a0;
         if (signo == SIGSYS) {
             // ★ 一律静默拒绝：既不读 guest 内存（node 传的 act 布局不可预期，
@@ -4851,6 +4882,7 @@ int ldr_main(int argc, char **argv, char **envp) {
     //   「开了 DEBUG 一个字节都没有」的直接原因。
     g_dbg = envp_has_(envp, "DSH_ALPINE_DEBUG");
     if (g_dbg) ldr_install_crash_handlers();
+    ldr_ignore_job_signals();
     g_force_container_path = 1;
     const char *rootfs = argv[base];
     scopy_(g_interp_path, argv[base + 1]);

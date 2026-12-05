@@ -464,3 +464,81 @@
 - `dsh-exec open` 未验证（会拉起外部应用、打断自动化）。
 - 桌面（Linux desktop）本轮未回归。
 - Termux 仍缺：常驻 `sshd`、`termux-api` 全字段、`~/storage` 多目录映射、`do-release-upgrade`。
+
+## 第一百六十三章 · 2026-12-05 · 0.1.23：修复「输入啥都提示 Stopped」+ 终端字体对齐 Termux
+
+用户反馈：「它本身感觉显示字体和命令行跟 termux 很不一样，而且我现在实测，输入啥它都提示 Stopped」。
+
+### 1. Stopped 的真因：作业收尾时 SIGTTOU 停住整条命令
+
+不是命令本身的问题，也不是 PTY 输入通道坏了。**任何外部命令**执行完都会出现 `[1]+ Stopped`，
+此后输入只回显不执行（看起来像终端死了）。
+
+取证（模拟器 x86_64，0.1.22 最终包）：
+
+- 被停进程 `/proc/<pid>/syscall` = `16(ioctl) 0xff 0x5410(TIOCSPGRP) ...`，
+  `/proc/<pid>/wchan` = `do_signal_stop` → 是在把前台进程组交还 shell 时被 **SIGTTOU** 停住；
+- `ps -o pid,pgid,tpgid,stat,comm`：bash 自身 `S<>s+`（前台），子作业 `T<`（已停）；
+- 同一会话先 `set +m`（关作业控制）后连续 18 条外部命令 **0 次 Stopped**；
+  恢复 `set -m` 立刻回到随机 Stopped。
+
+原因：bash 在 TTY 上默认开启作业控制（`monitor on`），作业收尾要 `tcsetpgrp()` 把前台进程组交还。
+本 runtime 里 guest 的进程组/会话关系与最终 PTY 不完全一致（loader 隔着 exec 重入与 fork），
+内核判定它属于「后台进程组」，于是按 POSIX 用 SIGTTOU 停住它。
+
+### 2. 三次失败的尝试（记录下来，避免后人重走）
+
+| 尝试 | 结果 | 为什么不够 |
+|---|---|---|
+| PTY 子进程 `signal(SIGTTOU, SIG_IGN)`（`dsh_pty.c`） | 有改善但仍会停 | bash 为作业重置信号处置，一次性设置覆盖不到后续 fork |
+| `/etc/profile.d/00-dsh-runtime.sh` 写 `set +m` | 无效 | bash 的 `-i` 在读取 profile **之前**已按 TTY 打开 monitor |
+| `~/.bashrc` 写 `set +m` | 部分有效 | 只在登录交互 shell 生效，且 `bash -c`/`sh script` 等路径完全绕过 |
+
+还踩过一次**引号丢失**：`adb shell run-as ... sh -c` 里 `trap '' TTOU TTIN TSTP` 的空引号被吃掉，
+变成 `trap TTOU TTIN TSTP`（意思是把信号动作设回默认），反而更糟。改配置时用 base64 传文本最稳。
+
+### 3. 最终修法：loader 层面忽略，并拒绝 guest 改回
+
+`src/dsh_alpine.c` 新增 `ldr_ignore_job_signals()`，在 `ldr_main` 里（`g_dbg` 判定之后）调用：
+把 **TSTP(20) / TTIN(21) / TTOU(22)** 全部设为 `SIG_IGN`；忽略态由 fork/exec 继承，
+所以 guest 里再起多少子进程都保持忽略。
+
+同时在 `SYS_rt_sigaction` 分支最前面拦截：`if (a0 == 20 || a0 == 21 || a0 == 22) { r[0] = 0; return; }`
+—— guest 以为设置成功，实际永远是 `SIG_IGN`。与既有的 SIGSYS 处理完全同源。
+
+代价（明确写出）：**Ctrl-Z 不再挂起作业**。本 runtime 没有真正的终端前台语义（前台/后台由 App 决定），
+这个交换值得。
+
+验证（最终 0.1.23 包，模拟器）：
+
+- 先删掉 rootfs 里测试期写入的 `set +m`（确认 `~/.bashrc` 尾部只剩 `#fi`），**不依赖任何 profile**；
+- `set -o | grep monitor` 仍是 `on`；
+- 连续 20 条 `ls /usr/bin` 全部正常输出，`jobs` **输出为空**，无 `Stopped`；
+- Alpine 侧连续 15 条 `ls /etc` 同样干净（同一份 loader，两发行版共享修复）；
+- `cat /sdcard/cjk.txt` 正常显示中文与表格框线。
+
+### 4. 终端字体与配色对齐 Termux
+
+`.terminal/terminal.js` + `terminal.css`：
+
+- 字体栈：JetBrains Mono → Fira Code → Roboto Mono → Droid Sans Mono → DejaVu Sans Mono → monospace
+  （原来只有 `monospace`，落到系统默认，与 Termux 的等宽字形差别明显）；
+- 背景纯黑 `#000000`、前景 `#e5e5e5`，补齐 Termux 风格的 16 色 ANSI 面板（原主题只给了 3 个颜色）；
+- `lineHeight 1.15`、`cursorStyle: bar`、`drawBoldTextInBrightColors`、`scrollback 5000`；
+- 去掉终端区多余内边距（原 `6px 4px 2px`），改成 `2px 0 0 2px`，字符贴边；细滚动条（6px，`#3a3a3a`）。
+
+实测：`ls /usr/bin` 的目录蓝色、可执行绿色分层正确；中文渲染无缺字，「宽字符对齐检查」与
+`┌─┬─┐` 表格框线均正常对齐。
+
+### 5. 门禁与产物
+
+- `tests=36 failures=0 errors=0 skipped=2`；`MainActivityCompactModeTest` / `TerminalPaneToolbarTest` /
+  `ApkContentsTest` 全过；`git diff --check` 干净；`tools/test_mobile_loader.py` 两架构 OK。
+- `dist/dsh-linux-runtime-0.1.23-debug.apk`（72196389 字节），哈希见 `dist/SHA256SUMS.txt`，`sha256sum -c` 通过。
+- 版本 `0.1.23` / `versionCode 24`。
+
+### 6. 未验证 / 待办
+
+- 真机（PLZ110）未跑本轮包，结论均为模拟器 x86_64。
+- `Ctrl-Z` 语义已主动放弃（见上）；若将来要做真正的作业控制，得先让 guest 的会话/进程组与 PTY 一致。
+- Termux 观感还有差距：无 `Ctrl+V` 组合键菜单、无额外键盘行（Termux 有独立 `KEYCODE_*` 行）、无配色方案切换 UI。

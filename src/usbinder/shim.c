@@ -39,7 +39,23 @@ static int connect_broker(void) {
     return fd;
 }
 
+// 诊断：把每次碰到 binder 的 open 记一行（UB_TRACE=1 时）
+static void shim_trace(const char *msg, const char *detail) {
+    if (!getenv("UB_TRACE")) return;
+    long fd = syscall(SYS_openat, -100, "/data/local/tmp/ubin_trace.log",
+                      O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    syscall(SYS_write, fd, msg, strlen(msg));
+    if (detail) syscall(SYS_write, fd, detail, strlen(detail));
+    syscall(SYS_write, fd, "\n", 1);
+    syscall(SYS_close, fd);
+}
+
 static int hook_open(const char *path, int flags, mode_t mode) {
+    if (path && strstr(path, "binder")) shim_trace("open:", path);
+    // UB_PASS=1：透传给**真实** binder，只记录写缓冲，用来取得"工作状态下"的真实事务样本
+    if (is_binder_path(path) && getenv("UB_PASS"))
+        return (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode);
     if (is_binder_path(path)) {
         int fd = connect_broker();
         if (fd >= 0 && g_binder_n < MAXBFD) g_binder_fds[g_binder_n++] = fd;
@@ -53,9 +69,34 @@ int open(const char *path, int flags, ...) {
     return hook_open(path, flags, mode);
 }
 
+// fortify 形态：libbinder 的未定义符号里就是 __open_2（不是 open），
+// 只拦 open/open64/openat 会全部漏掉 —— 这是实测 558 个真服务的原因。
+int __open_2(const char *path, int flags) {
+    return hook_open(path, flags, 0);
+}
+
+int __openat_2(int dirfd, const char *path, int flags) {
+    if (is_binder_path(path)) return hook_open(path, flags, 0);
+    return (int)syscall(SYS_openat, dirfd, path, flags, 0);
+}
+
 int open64(const char *path, int flags, ...) {
     va_list ap; va_start(ap, flags); mode_t mode = (mode_t)va_arg(ap, int); va_end(ap);
     return hook_open(path, flags, mode);
+}
+
+// 64 位文件偏移下 bionic 实际走的是 openat64（libbinder 用的就是这个），
+// 只拦 openat 会漏掉 —— 实测真实 service 二进制就是这样绕过去的。
+int openat64(int dirfd, const char *path, int flags, ...) {
+    va_list ap; va_start(ap, flags); mode_t mode = (mode_t)va_arg(ap, int); va_end(ap);
+    if (is_binder_path(path)) return hook_open(path, flags, mode);
+    return (int)syscall(SYS_openat, dirfd, path, flags, mode);
+}
+
+int __openat(int dirfd, const char *path, int flags, ...) {
+    va_list ap; va_start(ap, flags); mode_t mode = (mode_t)va_arg(ap, int); va_end(ap);
+    if (is_binder_path(path)) return hook_open(path, flags, mode);
+    return (int)syscall(SYS_openat, dirfd, path, flags, mode);
 }
 
 int openat(int dirfd, const char *path, int flags, ...) {
@@ -71,17 +112,112 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
     return (void *)syscall(SYS_mmap, addr, len, prot, flags, fd, off);
 }
 
+// 真实 libbinder 的 data.ptr.buffer 是**本进程的用户态指针**，broker 在另一个进程里
+// 解引用会读到垃圾。所以转发前要把 parcel 拷进本帧、把指针改写成帧内偏移。
+// 判断依据：ptr + size 落在写缓冲内 => 已经是偏移（我们自己的客户端就是这种）。
+#define RW_MAX 16384
+static uint8_t g_rw_buf[RW_MAX];
+
+static int rewrite_write_buf(const void *in, size_t inlen, uint8_t *out, size_t outcap, size_t *outlen) {
+    const uint8_t *p = (const uint8_t *)in;
+    size_t ip = 0, op = 0;
+    while (ip + 4 <= inlen) {
+        uint32_t cmd;
+        memcpy(&cmd, p + ip, 4);
+
+        if (cmd == BC_TRANSACTION || cmd == BC_REPLY) {
+            if (ip + 4 + sizeof(struct binder_transaction_data) > inlen) return -1;
+            struct binder_transaction_data tr;
+            memcpy(&tr, p + ip + 4, sizeof(tr));
+            size_t need = 4 + sizeof(tr) + (size_t)tr.data_size;
+            if (op + need > outcap) return -1;
+
+            uint8_t *dst = out + op;
+            memcpy(dst, &cmd, 4);
+            memcpy(dst + 4, &tr, sizeof(tr));
+            uint8_t *payload = dst + 4 + sizeof(tr);
+
+            if (tr.data_size) {
+                if (tr.data.ptr.buffer + tr.data_size <= inlen) {
+                    memcpy(payload, p + tr.data.ptr.buffer, (size_t)tr.data_size);
+                } else {
+                    memcpy(payload, (const void *)(uintptr_t)tr.data.ptr.buffer, (size_t)tr.data_size);
+                }
+                struct binder_transaction_data nt = tr;
+                nt.data.ptr.buffer = (binder_uintptr_t)(payload - out);
+                memcpy(dst + 4, &nt, sizeof(nt));
+            }
+            op += need;
+            ip += 4 + sizeof(tr);
+            continue;
+        }
+        if (cmd == BC_FREE_BUFFER) {
+            if (ip + 12 > inlen) return -1;
+            memcpy(out + op, p + ip, 12); op += 12; ip += 12; continue;
+        }
+        if (cmd == BC_ACQUIRE || cmd == BC_RELEASE || cmd == BC_INCREFS || cmd == BC_DECREFS ||
+            cmd == BC_ATTEMPT_ACQUIRE) {
+            if (ip + 8 > inlen) return -1;
+            memcpy(out + op, p + ip, 8); op += 8; ip += 8; continue;
+        }
+        if (cmd == BC_REQUEST_DEATH_NOTIFICATION || cmd == BC_CLEAR_DEATH_NOTIFICATION) {
+            if (ip + 16 > inlen) return -1;
+            memcpy(out + op, p + ip, 16); op += 16; ip += 16; continue;
+        }
+        if (cmd == BC_DEAD_BINDER_DONE) {
+            if (ip + 12 > inlen) return -1;
+            memcpy(out + op, p + ip, 12); op += 12; ip += 12; continue;
+        }
+        // 其余按 4 字节命令处理（BC_ENTER_LOOPER / BC_EXIT_LOOPER 等）
+        memcpy(out + op, p + ip, 4); op += 4; ip += 4;
+    }
+    *outlen = op;
+    return 0;
+}
+
+// 回复方向要反过来：broker 给的 data.ptr.buffer 是帧内偏移，
+// 而 libbinder 需要的是**本进程里的真实指针**（它直接 ipcSetDataReference 解引用）。
+static void fixup_read_buf(uint8_t *buf, size_t len) {
+    if (len < 4 + sizeof(struct binder_transaction_data)) return;
+    uint32_t cmd;
+    memcpy(&cmd, buf, 4);
+    if (cmd != BR_REPLY && cmd != BR_TRANSACTION) return;
+    struct binder_transaction_data tr;
+    memcpy(&tr, buf + 4, sizeof(tr));
+    uintptr_t p = (uintptr_t)tr.data.ptr.buffer;
+    if (tr.data_size && p + tr.data_size <= len) {
+        tr.data.ptr.buffer = (binder_uintptr_t)(buf + p);
+        memcpy(buf + 4, &tr, sizeof(tr));
+    }
+}
+
 static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
-    struct ub_hdr h = { UB_MAGIC, 1, (uint32_t)bwr->write_size, (uint32_t)bwr->read_size };
+    const void *wb = (const void *)bwr->write_buffer;
+    size_t wlen = bwr->write_size;
+    if (wlen && rewrite_write_buf(wb, wlen, g_rw_buf, sizeof(g_rw_buf), &wlen) == 0) wb = g_rw_buf;
+
+    struct ub_hdr h = { UB_MAGIC, 1, (uint32_t)wlen, (uint32_t)bwr->read_size };
     if (ub_write_all(fd, &h, sizeof(h)) < 0) return -1;
-    if (bwr->write_size && ub_write_all(fd, (const void *)bwr->write_buffer, bwr->write_size) < 0) return -1;
+    if (wlen && ub_write_all(fd, wb, wlen) < 0) return -1;
     struct ub_hdr oh;
     if (ub_read_all(fd, &oh, sizeof(oh)) < 0 || oh.magic != UB_MAGIC) return -1;
     if (oh.type != 2) return -1;
     if (oh.read_size) {
         if (ub_read_all(fd, (void *)bwr->read_buffer, oh.read_size) < 0) return -1;
     }
+    if (oh.read_size) fixup_read_buf((uint8_t *)bwr->read_buffer, oh.read_size);
     bwr->read_consumed = oh.read_size;
+    if (getenv("UB_TRACE")) {
+        char b[64]; int n = 0;
+        b[n++] = 'R'; b[n++] = 'T'; b[n++] = ' ';
+        b[n++] = (char)('0' + (int)(bwr->write_size / 10 % 10));
+        b[n++] = (char)('0' + (int)(bwr->write_size % 10));
+        b[n++] = '/';
+        b[n++] = (char)('0' + (int)(oh.read_size / 10 % 10));
+        b[n++] = (char)('0' + (int)(oh.read_size % 10));
+        b[n] = 0;
+        shim_trace("", b);
+    }
     return 0;
 }
 
@@ -90,7 +226,41 @@ int ioctl(int fd, int req, ...) {
     va_list ap; va_start(ap, req);
     void *arg = va_arg(ap, void *); va_end(ap);
 
-    if (!is_binder_fd(fd)) return (int)syscall(SYS_ioctl, fd, req, arg);
+    if (getenv("UB_PASS") && fd >= 0 && (unsigned)req == (unsigned)BINDER_WRITE_READ) {
+        struct binder_write_read *b = (struct binder_write_read *)arg;
+        if (b->write_size) {
+            uint8_t buf[128]; size_t n = b->write_size < sizeof(buf) ? b->write_size : sizeof(buf);
+            memcpy(buf, (const void *)b->write_buffer, n);
+            char hex[400]; size_t hn = 0;
+            for (size_t i = 0; i < n && hn < sizeof(hex) - 4; i++) {
+                static const char *hx = "0123456789abcdef";
+                hex[hn++] = hx[buf[i] >> 4]; hex[hn++] = hx[buf[i] & 15]; hex[hn++] = ' ';
+            }
+            hex[hn] = 0;
+            shim_trace("WR ", hex);
+        }
+        int rc = (int)syscall(SYS_ioctl, fd, req, arg);
+        if (b->read_consumed) {
+            uint8_t *rb = (uint8_t *)b->read_buffer;
+            size_t n = b->read_consumed < 120 ? b->read_consumed : 120;
+            char hex2[400]; size_t hn2 = 0;
+            for (size_t i = 0; i < n && hn2 < sizeof(hex2) - 4; i++) {
+                static const char *hx = "0123456789abcdef";
+                hex2[hn2++] = hx[rb[i] >> 4]; hex2[hn2++] = hx[rb[i] & 15]; hex2[hn2++] = ' ';
+            }
+            hex2[hn2] = 0;
+            shim_trace("RD ", hex2);
+        }
+        return rc;
+    }
+    if (!is_binder_fd(fd)) {
+        if ((unsigned)req == (unsigned)BINDER_VERSION) {
+            char b[32]; int n = 0; b[n++]='v'; b[n++]='e'; b[n++]='r'; b[n++]=':';
+            b[n++] = (char)('0' + (fd % 10)); b[n] = 0;
+            shim_trace("ioctl-unmatched-fd ", b);
+        }
+        return (int)syscall(SYS_ioctl, fd, req, arg);
+    }
 
     switch ((unsigned)(unsigned int)req) {
     case BINDER_VERSION: {
@@ -106,5 +276,27 @@ int ioctl(int fd, int req, ...) {
         return binder_roundtrip(fd, (struct binder_write_read *)arg);
     default:
         return -1;
+    }
+}
+
+// 诊断用：证明 shim 真的被加载了（LD_PRELOAD 被忽略时这里是空的）。
+// 只写文件、只用 syscall，避免触发任何高层 API。
+__attribute__((constructor))
+static void ub_shim_loaded(void) {
+    const char *p = "/data/local/tmp/ubin_shim.log";
+    long fd = syscall(SYS_openat, -100 /*AT_FDCWD*/, p,
+                      O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        char buf[64];
+        long pid = syscall(SYS_getpid);
+        int n = 0;
+        buf[n++] = 'p'; buf[n++] = 'i'; buf[n++] = 'd'; buf[n++] = '=';
+        char tmp[16]; int t = 0;
+        if (pid == 0) tmp[t++] = '0';
+        while (pid > 0) { tmp[t++] = (char)('0' + pid % 10); pid /= 10; }
+        while (t > 0) buf[n++] = tmp[--t];
+        buf[n++] = '\n';
+        syscall(SYS_write, fd, buf, n);
+        syscall(SYS_close, fd);
     }
 }

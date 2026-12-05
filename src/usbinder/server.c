@@ -42,7 +42,13 @@ static int transact(uint32_t handle, uint32_t code, const void *data, size_t len
 
     struct binder_transaction_data rtr;
     memcpy(&rtr, rbuf + 4, sizeof(rtr));
-    size_t roff = (size_t)rtr.data.ptr.buffer;
+    // shim 会把回复里的偏移改写成真实指针，两种形态都要能读
+
+    size_t roff = ((uintptr_t)rtr.data.ptr.buffer < bwr.read_consumed)
+
+        ? (size_t)rtr.data.ptr.buffer
+
+        : (size_t)((const uint8_t *)(uintptr_t)rtr.data.ptr.buffer - rbuf);
     if (roff + rtr.data_size > bwr.read_consumed) return -1;
     size_t n = rtr.data_size < outcap ? (size_t)rtr.data_size : outcap;
     if (out && n) memcpy(out, rbuf + roff, n);
@@ -82,7 +88,10 @@ int main(int argc, char **argv) {
 
         struct binder_transaction_data tr;
         memcpy(&tr, rbuf + 4, sizeof(tr));
-        size_t poff = (size_t)tr.data.ptr.buffer;
+        // shim 会把偏移改写成真实指针，两种形态都要能读
+        size_t poff = ((uintptr_t)tr.data.ptr.buffer < bwr.read_consumed)
+            ? (size_t)tr.data.ptr.buffer
+            : (size_t)((const uint8_t *)(uintptr_t)tr.data.ptr.buffer - rbuf);
         const char *msg = (const char *)(rbuf + poff);
         size_t mlen = tr.data_size;
         printf("got transaction code=%u len=%zu\n", tr.code, mlen);
@@ -111,6 +120,8 @@ int main(int argc, char **argv) {
         bw.write_size = off;
         bw.write_buffer = (binder_uintptr_t)wbuf;
         bw.read_size = 0;
+        if (getenv("UB_DEBUG_SRV")) { printf("sending reply len=%zu off=%zu\n", (size_t)rl, off); fflush(stdout); }
         if (ioctl(binder_fd, BINDER_WRITE_READ, &bw) < 0) { perror("reply"); return 4; }
+        if (getenv("UB_DEBUG_SRV")) { printf("reply sent\n"); fflush(stdout); }
     }
 }

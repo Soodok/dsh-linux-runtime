@@ -37,7 +37,13 @@ static int transact(uint32_t handle, uint32_t code, const void *data, size_t len
     if (bwr.read_consumed < 4 + sizeof(struct binder_transaction_data)) return -1;
     struct binder_transaction_data rtr;
     memcpy(&rtr, rbuf + 4, sizeof(rtr));
-    size_t roff = (size_t)rtr.data.ptr.buffer;
+    // shim 会把回复里的偏移改写成真实指针，两种形态都要能读
+
+    size_t roff = ((uintptr_t)rtr.data.ptr.buffer < bwr.read_consumed)
+
+        ? (size_t)rtr.data.ptr.buffer
+
+        : (size_t)((const uint8_t *)(uintptr_t)rtr.data.ptr.buffer - rbuf);
     size_t n = rtr.data_size < outcap ? (size_t)rtr.data_size : outcap;
     if (out && n) memcpy(out, rbuf + roff, n);
     if (outlen) *outlen = n;

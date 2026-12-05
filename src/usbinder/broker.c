@@ -80,6 +80,75 @@ static uint8_t *build_transaction(const struct binder_transaction_data *in,
     return b;
 }
 
+// 真正的 binder 回复：读缓冲里必须是 BR_REPLY 命令 + transaction_data + parcel。
+// 只回 0 字节会让 libbinder 认为"还没回"，原地重试（实测死循环）。
+#define B_PING      0x5f504e47u   // B_PACK_CHARS('_','P','N','G')
+#define B_INTERFACE 0x5f4e5446u   // B_PACK_CHARS('_','N','T','F')
+
+static void dump_hex(const char *tag, const uint8_t *p, size_t n);   // 定义在后部
+
+// AIDL 的 String16：int32 字符数 + UTF-16 字符 + 结尾 0，再按 4 字节对齐
+static size_t put_string16(uint8_t *p, const char *s) {
+    size_t len = strlen(s);
+    uint32_t n = (uint32_t)len;
+    memcpy(p, &n, 4);
+    size_t off = 4;
+    for (size_t i = 0; i < len; i++) { p[off++] = (uint8_t)s[i]; p[off++] = 0; }
+    p[off++] = 0; p[off++] = 0;
+    while (off % 4) p[off++] = 0;
+    return off;
+}
+
+static void send_br_reply(int fd, const uint8_t *parcel, size_t plen) {
+    uint8_t buf[4 + sizeof(struct binder_transaction_data) + 512];
+    if (plen > 512) plen = 512;
+    uint32_t cmd = BR_REPLY;
+    memcpy(buf, &cmd, 4);
+    struct binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.data_size = (binder_size_t)plen;
+    tr.data.ptr.buffer = (binder_uintptr_t)(4 + sizeof(tr));
+    memcpy(buf + 4, &tr, sizeof(tr));
+    if (plen) memcpy(buf + 4 + sizeof(tr), parcel, plen);
+    reply_read(fd, buf, (uint32_t)(4 + sizeof(tr) + plen));
+}
+
+// 列服务：AIDL 回复 = [int32 status][int32 count][String16...]
+static size_t put_string16(uint8_t *p, const char *s);   // 定义在后部
+
+// 完全照内核的回复形态：BR_TRANSACTION_COMPLETE + BR_REPLY(data_size=0)。
+// 只回 BR_REPLY 时真实 libbinder 会认为 servicemanager 没应答，原地重试。
+static void send_br_pong(int fd) {
+    // 逐字节对照过真机内核：BR_SPAWN_LOOPER + BR_TRANSACTION_COMPLETE + BR_REPLY(size=0)
+    uint8_t buf[4 + 4 + 4 + sizeof(struct binder_transaction_data)];
+    uint32_t c0 = BR_SPAWN_LOOPER, c1 = BR_TRANSACTION_COMPLETE, c2 = BR_REPLY;
+    memcpy(buf, &c0, 4);
+    memcpy(buf + 4, &c1, 4);
+    memcpy(buf + 8, &c2, 4);
+    struct binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    // 指针必须有效：给 4 字节 status=0，shim 会把偏移还原成真实指针
+    tr.data_size = 4;
+    tr.data.ptr.buffer = 12 + sizeof(tr);
+    memcpy(buf + 12, &tr, sizeof(tr));
+    memset(buf + 12 + sizeof(tr), 0, 4);
+    reply_read(fd, buf, 12 + sizeof(tr) + 4);
+}
+
+static void reply_list_services(int ci) {
+    uint8_t buf[4096];
+    size_t off = 0;
+    int32_t st = 0, cnt = 0;
+    for (int i = 0; i < g_n; i++) if (g_c[i].is_service) cnt++;
+    memcpy(buf + off, &st, 4); off += 4;
+    memcpy(buf + off, &cnt, 4); off += 4;
+    for (int i = 0; i < g_n; i++) {
+        if (!g_c[i].is_service) continue;
+        off += put_string16(buf + off, g_c[i].name);
+    }
+    send_br_reply(g_c[ci].fd, buf, off);
+}
+
 static void handle_add_service(int ci, const uint8_t *parcel, size_t plen, uint32_t read_cap) {
     char name[64];
     if (!get_name_from_parcel(parcel, plen, name, sizeof(name))) { reply_read(g_c[ci].fd, NULL, 0); return; }
@@ -125,6 +194,7 @@ static void handle_get_service(int ci, const uint8_t *parcel, size_t plen) {
 
 // 处理一条 write buffer；返回 1 表示已回复读请求，0 表示要挂起等对端
 static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_cap) {
+    if (getenv("UB_TRACE_B")) fprintf(stderr, "conn %d cmds wsize=%zu\n", ci, wsize);
     size_t off = 0;
     while (off + 4 <= wsize) {
         uint32_t cmd;
@@ -142,9 +212,26 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             off += plen;
 
             if (tr.target.handle == 0) {
+                // 0x5f504e47 / 6 都按 listServices 处理：实测真机 service 二进制的
+                // listServices 代码不是 4（4 是 getService，逐个查名字用）。
+                if (tr.code == B_PING) {
+                    if (getenv("UB_FAIL_PING")) { uint32_t fr = BR_FAILED_REPLY; reply_read(g_c[ci].fd, &fr, 4); return 1; }
+                    send_br_pong(g_c[ci].fd); return 1;
+                }
+                if (tr.code == 6) { reply_list_services(ci); return 1; }
+                if (tr.code == B_INTERFACE) {
+                    uint8_t buf[128];
+                    size_t n = put_string16(buf, "android.os.IServiceManager");
+                    send_br_reply(g_c[ci].fd, buf, n);
+                    return 1;
+                }
                 if (tr.code == 3) { handle_add_service(ci, parcel, plen, read_cap); return 1; }
-                if (tr.code == 1 || tr.code == 2) { handle_get_service(ci, parcel, plen); return 1; }
-                reply_read(g_c[ci].fd, NULL, 0);
+                if (tr.code == 1 || tr.code == 2 || tr.code == 4)
+                { handle_get_service(ci, parcel, plen); return 1; }
+                if (getenv("UB_DUMP_STRUCT")) {
+                    dump_hex("UNKNOWN-CMD-PARCEL", parcel, plen < 128 ? plen : 128);
+                }
+                send_br_reply(g_c[ci].fd, NULL, 0);
                 return 1;
             }
 
@@ -162,6 +249,7 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             } else {
                 free(frame);
             }
+            if (getenv("UB_TRACE_B")) fprintf(stderr, "  fwd txn conn %d -> svc %d (handle %u)\n", ci, si, tr.target.handle);
             // 先挂起客户端，等服务的 BC_REPLY
             g_c[ci].waiting_read = 1;
             g_c[ci].read_cap = read_cap;
@@ -178,6 +266,7 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             if (poff + plen > wsize) return 0;
             off += plen;
 
+            if (getenv("UB_TRACE_B")) fprintf(stderr, "  reply from conn %d to client %d\n", ci, g_c[ci].client_of);
             int ci_client = g_c[ci].client_of;
             if (ci_client >= 0 && ci_client < g_n && g_c[ci_client].waiting_read) {
                 uint8_t *frame = NULL;
@@ -197,12 +286,26 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             return 1;
         }
         if (cmd == BC_FREE_BUFFER) { if (off + sizeof(binder_uintptr_t) > wsize) return 0; off += sizeof(binder_uintptr_t); continue; }
-        if (cmd == BC_ENTER_LOOPER || cmd == BC_EXIT_LOOPER || cmd == BC_INCREFS || cmd == BC_ACQUIRE ||
-            cmd == BC_RELEASE || cmd == BC_DECREFS || cmd == BC_REQUEST_DEATH_NOTIFICATION ||
-            cmd == BC_CLEAR_DEATH_NOTIFICATION || cmd == BC_REGISTER_LOOPER) continue;
-        return 0;
+        if (cmd == BC_ACQUIRE || cmd == BC_RELEASE || cmd == BC_INCREFS || cmd == BC_DECREFS) {
+            if (off + 4 > wsize) return 0; off += 4; continue;
+        }
+        if (cmd == BC_ENTER_LOOPER || cmd == BC_EXIT_LOOPER ||
+            cmd == BC_REQUEST_DEATH_NOTIFICATION || cmd == BC_CLEAR_DEATH_NOTIFICATION ||
+            cmd == BC_REGISTER_LOOPER) continue;
+        return 2;   // 未知命令：消费掉并回空读，避免客户端永久阻塞
     }
-    return 0;
+    return 2;       // 命令都处理完了，没有待回复的事务
+}
+
+// UB_DUMP=1 时把客户端写来的字节原样打出来（用于对照真实 libbinder 的 parcel 布局）
+static void dump_hex(const char *tag, const uint8_t *p, size_t n) {
+    if (!getenv("UB_DUMP")) return;
+    fprintf(stderr, "%s len=%zu\n", tag, n);
+    for (size_t i = 0; i < n; i += 16) {
+        fprintf(stderr, "  %04zu:", i);
+        for (size_t j = i; j < i + 16 && j < n; j++) fprintf(stderr, " %02x", p[j]);
+        fprintf(stderr, "\n");
+    }
 }
 
 static void serve_conn(int ci) {
@@ -229,8 +332,22 @@ static void serve_conn(int ci) {
             g_c[ci].read_cap = h.read_size;
         }
     } else {
+        if (getenv("UB_DUMP")) dump_hex("W", wbuf, h.write_size);
+        if (getenv("UB_DUMP_STRUCT") && h.write_size >= 4 + sizeof(struct binder_transaction_data)) {
+            uint32_t c0; memcpy(&c0, wbuf, 4);
+            struct binder_transaction_data t;
+            memcpy(&t, wbuf + 4, sizeof(t));
+            fprintf(stderr, "CMD=0x%08x handle=%u code=%u flags=0x%x pid=%d uid=%u dsize=%llu osize=%llu ptr=%llu\n",
+                    c0, t.target.handle, t.code, t.flags, t.sender_pid, t.sender_euid,
+                    (unsigned long long)t.data_size, (unsigned long long)t.offsets_size,
+                    (unsigned long long)t.data.ptr.buffer);
+            if (t.data.ptr.buffer + t.data_size <= h.write_size) {
+                dump_hex("  PARCEL", wbuf + t.data.ptr.buffer, (size_t)t.data_size);
+            }
+        }
         int replied = handle_cmds(ci, wbuf, h.write_size, h.read_size);
-        if (replied) { /* handle_cmds 里已回 */ }
+        if (replied == 2) reply_read(g_c[ci].fd, NULL, 0);   // 内核在这种情况下也是立即返回
+        else if (replied == 1) { /* 已回 */ }
     }
     free(wbuf);
 }

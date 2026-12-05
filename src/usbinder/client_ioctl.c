@@ -61,7 +61,13 @@ int main(int argc, char **argv) {
     memcpy(&rcmd, rbuf, 4);
     struct binder_transaction_data rtr;
     memcpy(&rtr, rbuf + 4, sizeof(rtr));
-    size_t roff = (size_t)rtr.data.ptr.buffer;
+    // shim 会把回复里的偏移改写成真实指针，两种形态都要能读
+
+    size_t roff = ((uintptr_t)rtr.data.ptr.buffer < bwr.read_consumed)
+
+        ? (size_t)rtr.data.ptr.buffer
+
+        : (size_t)((const uint8_t *)(uintptr_t)rtr.data.ptr.buffer - rbuf);
     uint32_t rlen = 0;
     memcpy(&rlen, rbuf + roff, 4);
     printf("cmd=0x%x code=%u reply=%.*s\n", rcmd, rtr.code, (int)rlen, (const char *)(rbuf + roff + 4));

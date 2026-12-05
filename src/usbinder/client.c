@@ -55,7 +55,11 @@ int main(int argc, char **argv) {
     struct binder_transaction_data rtr;
     memcpy(&rtr, resp + 4, sizeof(rtr));
     uint32_t rlen = 0;
-    size_t roff = (size_t)rtr.data.ptr.buffer;
+    // shim 会把回复里的偏移改写成真实指针，两种形态都要能读
+
+    size_t roff = ((uintptr_t)rtr.data.ptr.buffer < oh.read_size)
+        ? (size_t)rtr.data.ptr.buffer
+        : (size_t)((const uint8_t *)(uintptr_t)rtr.data.ptr.buffer - resp);
     memcpy(&rlen, resp + roff, 4);
     printf("%.*s\n", (int)rlen, (const char *)(resp + roff + 4));
     close(fd);

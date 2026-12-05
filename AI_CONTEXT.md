@@ -542,3 +542,36 @@
 - 真机（PLZ110）未跑本轮包，结论均为模拟器 x86_64。
 - `Ctrl-Z` 语义已主动放弃（见上）；若将来要做真正的作业控制，得先让 guest 的会话/进程组与 PTY 一致。
 - Termux 观感还有差距：无 `Ctrl+V` 组合键菜单、无额外键盘行（Termux 有独立 `KEYCODE_*` 行）、无配色方案切换 UI。
+
+### 7. 真机（PLZ110 / arm64）复验 —— 2026-12-05 11:31~11:50
+
+**包身份核对（逐字节）**：
+
+- 设备 `/data/app/.../base.apk` 的 sha256 = `6425b9a70b34fc38a29c5b94fbbcf44a7fdbea6907ddc4a71436be5ad6fd0083`，
+  本地 `dist/dsh-linux-runtime-0.1.23-debug.apk` 同值；两者大小同为 `72196389` 字节。
+  → 手机上跑的确实就是本轮产物，不是旧包。
+- `dumpsys package app.dsh.runtime | grep versionName` = `0.1.23`；`ro.product.cpu.abi` = `arm64-v8a`。
+
+**loader 信号修复在 arm64 上的独立取证**（不依赖界面，用 `/data/local/tmp/` 脚本 + `run-as`）：
+
+- guest 内 `/proc/self/status` 的 `SigIgn: 0000002000380000`
+  → bit19=SIGTSTP、bit20=SIGTTIN、bit21=SIGTTOU 三位（0x380000）全部置位，即三个作业控制信号均为忽略；
+- guest 里执行 `trap - TTOU` 后 `SigIgn` 末尾变成 `…0004`，
+  但 **0x380000 这三位仍然在** → `rt_sigaction` 拦截生效，guest 改不回默认处置。
+
+**界面实测**（真机，Type 输入 → 回车）：
+
+- `ls /etc`、`uname -m`（返回 `aarch64`）、`cat /etc/os-release`（`Alpine Linux v3.24`）全部正常输出；
+- 连续 15 条 `ls /etc` + `cat` 之后 `jobs` 输出为空，**没有任何 `Stopped`**；
+- 与模拟器结论一致；信号处置本身与 ABI 无关，现已在 x86_64 与 arm64 两架构实测。
+
+**真机上两处与模拟器不同的观察（不是缺陷）**：
+
+- 提示符是 `localhost:~$` 而不是 `dsh@localhost:~$`：Alpine 的 `/etc/profile` 里 PS1 定义为
+  `\h:\w\$`（主机名，不含用户名），Ubuntu 那边才是 `\u@\h`。若要统一观感需改 PS1，属外观项。
+- 手机版 Alpine rootfs 的 `/etc/passwd` 已含 `dsh:x:10338:10338:DSH runtime:/root:/bin/bash`，
+  说明 `writeIdentity()` 在真机上也生效了（10338 是这台机器的应用 UID）。
+
+**辅助脚本落点**（复验用，非产品代码）：`/data/local/tmp/ldrtest*.sh`，通过 `run-as app.dsh.runtime /system/bin/sh` 执行。
+注意：在 Windows Git Bash 下给 adb 传含 `/data/...` 的命令要加 `MSYS2_ARG_CONV_EXCL='*'`，
+否则 `/data/local/tmp/x.sh` 会被改写成 `C:/Program Files/Git/data/...`（本轮踩过一次）。

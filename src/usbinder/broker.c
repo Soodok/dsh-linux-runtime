@@ -43,6 +43,7 @@ static void send_frame(int fd, uint32_t type, const void *payload, uint32_t len)
 
 // 把「读缓冲区」回给请求方（type=2）
 static void reply_read(int fd, const void *buf, uint32_t len) {
+    if (getenv("UB_TRACE_B")) fprintf(stderr, "  REPLY %u bytes\n", len);
     struct ub_hdr h = { UB_MAGIC, 2, 0, len };
     ub_write_all(fd, &h, sizeof(h));
     if (len) ub_write_all(fd, buf, len);
@@ -254,8 +255,7 @@ static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
         memcpy(parcel + off, &cookie, 8); off += 8;
         offs[ocount++] = obj_off;
     } else {
-        memset(parcel + off, 0, 16); off += 16;   // null binder object
-        offs[ocount++] = 4;
+        memset(parcel + off, 0, 4); off += 4;   // AIDL null binder = int32 0（不是空对象）
     }
     send_br_reply_ex(g_c[ci].fd, parcel, off, offs, ocount);
 }
@@ -341,14 +341,21 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                     return 1;
                 }
                 if (tr.code == 5) { handle_aidl_add_service(ci, parcel, plen); return 1; }
-                if (tr.code == 4) { handle_aidl_get_service(ci, parcel, plen); return 1; }
+                if (tr.code == 2 || tr.code == 4) { handle_aidl_get_service(ci, parcel, plen); return 1; }
                 if (tr.code == 3) { handle_add_service(ci, parcel, plen, read_cap); return 1; }
                 if (tr.code == 1 || tr.code == 2)
                 { handle_get_service(ci, parcel, plen); return 1; }
                 if (getenv("UB_DUMP_STRUCT")) {
                     dump_hex("UNKNOWN-CMD-PARCEL", parcel, plen < 128 ? plen : 128);
                 }
-                send_br_reply(g_c[ci].fd, NULL, 0);
+                if (getenv("UB_TRACE_B")) fprintf(stderr, "  UNKNOWN code=%u dsize=%llu\n",
+                                                  tr.code, (unsigned long long)tr.data_size);
+                // unknown-code status reply：AIDL 的回复以 [int32 status] 开头，
+                // 回 0 字节会让 libbinder_ndk 读 status 失败（实测 INT_MIN → abort）
+                {
+                    int32_t st0 = 0;
+                    send_br_reply(g_c[ci].fd, (const uint8_t *)&st0, 4);
+                }
                 return 1;
             }
 
@@ -444,6 +451,8 @@ static void serve_conn(int ci) {
             free(g_c[ci].out[0]);
             for (int i = 1; i < g_c[ci].out_n; i++) { g_c[ci].out[i - 1] = g_c[ci].out[i]; g_c[ci].out_len[i - 1] = g_c[ci].out_len[i]; }
             g_c[ci].out_n--;
+        } else if (getenv("UB_NONBLOCK")) {
+            reply_read(g_c[ci].fd, NULL, 0);
         } else {
             g_c[ci].waiting_read = 1;
             g_c[ci].read_cap = h.read_size;

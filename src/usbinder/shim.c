@@ -300,6 +300,26 @@ int ioctl(int fd, int req, ...) {
             }
             hex2[hn2] = 0;
             shim_trace("RD ", hex2);
+            // 真实内核的 parcel 在 mmap 区，指针在本进程有效 → 直接 dump 出来对照
+            for (size_t i = 0; i + 4 + sizeof(struct binder_transaction_data) <= n; i += 4) {
+                uint32_t c;
+                memcpy(&c, rb + i, 4);
+                if (c != BR_REPLY && c != BR_TRANSACTION) continue;
+                struct binder_transaction_data t2;
+                memcpy(&t2, rb + i + 4, sizeof(t2));
+                if (t2.data_size && t2.data.ptr.buffer) {
+                    const uint8_t *pp = (const uint8_t *)(uintptr_t)t2.data.ptr.buffer;
+                    char h3[400]; size_t k3 = 0;
+                    size_t m3 = t2.data_size < 96 ? (size_t)t2.data_size : 96;
+                    for (size_t k = 0; k < m3 && k3 < 380; k++) {
+                        static const char *hx = "0123456789abcdef";
+                        h3[k3++] = hx[pp[k] >> 4]; h3[k3++] = hx[pp[k] & 15]; h3[k3++] = ' ';
+                    }
+                    h3[k3] = 0;
+                    shim_trace("PARCEL_REAL ", h3);
+                }
+                break;
+            }
         }
         return rc;
     }

@@ -2386,7 +2386,43 @@ ttyS0::respawn:/sbin/getty -L 115200 ttyS0 vt100
 |---|---|
 | 解析链路（剥 ANSI/CR、去回显、截 marker） | **已验证**：`scripts/probes/_test_vm_serial.py` 14 passed / 0 failed |
 | 负对照（回包缺 marker） | **已验证**：必须转红为 exit 7 |
-| 真 QEMU + 真 guest 的端到端 | **未验证**：需要一台开着 cap.linux 的设备，且容器内装好 qemu 与带 ttyS0 getty 的 guest 镜像 |
+| 真 QEMU + 真 guest 的端到端 | **已在真机验证**，见下 |
+
+### 真机实测（2026-12-05，OnePlus PLZ110 / Android 16 / arm64 / 内核 6.12.38）
+
+在手机上的 Alpine 3.22 aarch64 chroot 里装 `qemu-system-aarch64 10.0.0` +
+`linux-virt 6.12.120-0-virt`，guest 用 minirootfs + openrc 打成 1 GiB ext4：
+
+```
+dshgui vm-start --kernel /boot/vmlinuz-virt --initrd /boot/initramfs-virt \
+                --disk /tmp/guest.img --mem 1024
+dshgui vm-exec "uname -a"
+```
+
+原始回读（去 ANSI 后）：
+
+```
+Linux (none) 6.12.120-0-virt #1-Alpine SMP PREEMPT_DYNAMIC 2026-12-01 07:36:55 aarch64 Linux
+NAME="Alpine Linux"      ← cat /etc/os-release
+ID=alpine
+uid=0(root) gid=0(root)  ← id
+/dev/vda 973.4M 10.5M 895.7M 1% /   ← df -h /
+```
+
+- 冷启到能执行命令：**18 s**（TCG，同 ISA）；
+- 单条 `vm-exec` 往返约 4 s（其中 4 s 是脚本里等输出的固定窗口）；
+- 帧缓冲同时可用：`vm-status` 回 `P6 640 384 255`。
+
+### 三个只有真机才会暴露的坑
+
+1. **串口设备名不是 ttyS0**：`qemu-system-aarch64 -M virt` 的 PL011 是
+   `ttyAMA0`；写 `console=ttyS0` 会"内核在跑、一个字都收不到"。
+2. **`-M virt` 必须显式给**：aarch64 的 qemu 没有默认机器，漏了就
+   `No machine specified`。
+3. **`rootfstype=ext4` 不能省**：initramfs 探测失败会掉进 initramfs shell，
+   表现为 `/etc/os-release` 不存在、`/` 是 rootfs —— 很像"连上了"，其实是假成功。
+
+另外 `-vga` 是 x86 专属，arm64 带上直接启动失败；脚本已按 `uname -m` 分支。
 
 ### 为什么不用 AVF
 

@@ -269,7 +269,16 @@ cmd_vm_start() {
     #   guest 里 /proc/bus/input/devices 只有键盘。
     #   是 usb-ehci 不是 qemu-xhci —— 后者在
     #   TCG+SeaBIOS 下内核枚举不到。
-    set -- -m "$mem" -vga "$vga" -display none \
+    # -vga 只有 x86 有；arm64 的 -M virt 没有 VGA 设备，带上会直接启动失败。
+    vm_arch=$(uname -m)
+    set -- -m "$mem" -display none
+    case "$vm_arch" in
+        x86_64|i?86) set -- "$@" -vga "$vga" ;;
+        # arm64 的 qemu-system-aarch64 没有默认机器，必须显式 -M virt；
+        # -cpu max 打开 TCG 能模拟的全部特性（否则可能缺 pauth/ 原子指令）。
+        *)           set -- "$@" -M virt -cpu max ;;
+    esac
+    set -- "$@" \
         -monitor "tcp:127.0.0.1:$port,server,nowait" \
         -serial "tcp:127.0.0.1:$serport,server=on,wait=off" \
         -device usb-ehci -device usb-tablet,id=tab0 \
@@ -280,7 +289,17 @@ cmd_vm_start() {
     elif [ -n "$kernel" ]; then
         set -- "$@" -kernel "$kernel"
         [ -n "$initrd" ] && set -- "$@" -initrd "$initrd"
-        [ -n "$append" ] || append="console=tty0 console=ttyS0,115200 root=/dev/vda rw"
+        # 串口设备名随架构变：x86 是 ttyS0，arm64 的 virt 机器是 ttyAMA0。
+        # 写错就一个字都收不到（内核照常跑，控制台却在别的 tty 上）。
+        if [ -z "$append" ]; then
+            case "$vm_arch" in
+                # rootfstype/rootwait 不能省：Alpine 的 initramfs 没给类型时会
+                # 自己去探测，探测失败就掉进 initramfs shell —— 表现为"连上了
+                # 但 / 是 rootfs、/etc/os-release 不存在"这种很像成功的假象。
+                x86_64|i?86) append="console=tty0 console=ttyS0,115200 root=/dev/vda rw rootfstype=ext4 rootwait" ;;
+                *)           append="console=ttyAMA0,115200 root=/dev/vda rw rootfstype=ext4 rootwait" ;;
+            esac
+        fi
         set -- "$@" -append "$append"
         if [ -n "$disk" ]; then
             set -- "$@" -drive "file=$disk,if=none,id=vda,format=raw" \
@@ -456,6 +475,12 @@ cmd_vm_log() {
     tail -n "$n" "$VM_LOG"
 }
 
+# busybox 的 nc 没有 -q（只认 -w），GNU netcat 反过来。串口读完要等对端
+# 结束，标志选错会要么立刻返回空、要么永远挂着 —— 先探测再选。
+vm_nc_wait_flag() {
+    if nc -h 2>&1 | grep -q -- "-q"; then echo "-q"; else echo "-w"; fi
+}
+
 # 从串口原始字节里剥 ANSI 转义与 CR；纯文本化交给 sed，别在 awk 里做。
 vm_strip_ansi() {
     esc=$(printf '\033')
@@ -473,10 +498,20 @@ cmd_vm_exec() {
 
     cmdline="$*"
     marker="__DSH_EOF_$$_$(date +%s)__"
-    printf '%s\necho %s\n' "$cmdline" "$marker" > /tmp/dshgui-vm-cmd.txt
 
-    # -q 8：写完等 8 秒再断开。QEMU 的串口是长连接，不设 -q 会一直挂着。
-    raw=$(timeout 20 sh -c "nc -q 8 127.0.0.1 $VM_SER < /tmp/dshgui-vm-cmd.txt" 2>/dev/null || true)
+    # ★不能把命令写进文件再重定向给 nc：busybox nc 看到 stdin 立刻 EOF 就会
+    #   半关闭并退出，读不到 guest 的任何回包（真机实测 0 字节）。必须用带
+    #   间隔的生产者把连接"按住"几秒，等 guest 把输出吐完。
+    ncflag=$(vm_nc_wait_flag)
+    raw=$(CMD="$cmdline" MK="$marker" timeout 25 sh -c '
+        {
+            sleep 0.3
+            printf "%s\n" "$CMD"
+            sleep 1.2
+            printf "echo %s\n" "$MK"
+            sleep 2.5
+        } | nc '"$ncflag"' 10 127.0.0.1 '"$VM_SER"'
+    ' 2>/dev/null || true)
 
     printf '%s\n' "$raw" | vm_strip_ansi | awk -v m="$marker" '
         index($0, m) { found=1; exit }
@@ -486,8 +521,9 @@ cmd_vm_exec() {
     '
     rc=$?
     if [ "$rc" -eq 7 ]; then
-        echo "dshgui: 串口没回 marker —— guest 的 ttyS0 上没有 shell/getty？" >&2
-        echo "  检查 guest /etc/inittab 是否有: ttyS0::respawn:/sbin/getty -L 115200 ttyS0 vt100" >&2
+        echo "dshgui: 串口没回 marker —— guest 的串口上没有 shell/getty？" >&2
+        echo "  检查 guest /etc/inittab（x86 是 ttyS0，arm64 virt 是 ttyAMA0），例如：" >&2
+        echo "    ttyAMA0::respawn:/sbin/getty -L 115200 ttyAMA0 vt100" >&2
         exit 7
     fi
 }

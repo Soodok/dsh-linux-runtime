@@ -2326,3 +2326,63 @@ FRAME-SYNC-OK                                   ← 输出回到帧里
   + 坐标换算）、`LinuxActivity` 的触摸开关、`LinuxEnvironmentManager` 的
   `installLinuxTool()` 部署（幂等戳带字节数）
 - 同族：pitfalls #30（软链绝对路径）、#64（Android-x86 引导）
+
+---
+
+## 19. guest 串口文本通道：让 AI「读得到」而不只是「看得见」
+
+### 为什么加这一节
+
+11 月的 QEMU 链路只证明了「画面与输入通」：screendump 9 ms/帧、sendkey 注入后
+像素变化可量、PS/2 点击包级验证。但调试靠的是**文本**——内核日志、getty、
+shell 输出。此前这些一条都读不回来，AI 只能截图猜。
+
+现在 dshgui 给虚拟机固定开一个串口：
+
+```
+dshgui vm-start [--iso X] [--mem 768]     # 现在会自动加 -serial tcp:127.0.0.1:<serport>,server=on,wait=off
+dshgui vm-exec 'uname -a'                 # 在 guest 里执行并把文本读回来
+dshgui vm-log 40                          # QEMU 进程日志（起不来先看这个）
+dshgui vm-console                         # 交互式串口控制台
+```
+
+状态文件由 `pid:port` 扩成 `pid:monitor:serial`；旧的 `pid:port` 会被判成
+「没有串口」并提示重新 vm-start（不做静默降级）。
+
+### 判据（只认这一条）
+
+`vm-exec 'uname -a'` 必须打印出 guest 的 `Linux ...` 行，**不依赖截图、不依赖 OCR**。
+
+实现上把「读不到」和「命令没输出」分开：命令尾部追加一个每次运行唯一的
+marker，回包里找不到 marker 就 `exit 7` 并提示检查 guest 的
+`/etc/inittab` 是否挂了 ttyS0 getty——不允许把空输出当成成功。
+
+### guest 侧前提
+
+Alpine guest 的 `/etc/inittab` 需要有：
+
+```
+ttyS0::respawn:/sbin/getty -L 115200 ttyS0 vt100
+```
+
+内核 cmdline 需要有 `console=ttyS0,115200`（vm-start 的 -kernel 路径已默认带）。
+
+### 已验证 / 未验证
+
+| 项 | 状态 |
+|---|---|
+| 解析链路（剥 ANSI/CR、去回显、截 marker） | **已验证**：`scripts/probes/_test_vm_serial.py` 14 passed / 0 failed |
+| 负对照（回包缺 marker） | **已验证**：必须转红为 exit 7 |
+| 真 QEMU + 真 guest 的端到端 | **未验证**：需要一台开着 cap.linux 的设备，且容器内装好 qemu 与带 ttyS0 getty 的 guest 镜像 |
+
+### 为什么不用 AVF
+
+同一天在 OnePlus PLZ110（Android 16 / arm64 / KernelSU）上实测过 AVF：
+`/dev/gunyah`、`virtualizationservice`、`vm` CLI（含 `vm console`）、
+microdroid 镜像都在，官方终端 App 也能安装 525 MB 的 Debian 镜像
+（root_part 6,308,216,320 B，`build_id = ferrochrome/aarch64/hourly-1825`）。
+但两个硬门槛让它当不了产品路线：终端 App 默认被禁用、且 VM 只能由系统
+`virtualizationservice` 起（root shell 直接 `vm run` 会卡在
+`Failed to remove memlock rlimit` 与 Gunyah 的 `ENODEV`）。产品要覆盖
+所有手机，只能走不依赖 root/机型适配的通用路。
+

@@ -1,0 +1,43 @@
+#!/system/bin/sh
+# usbinder 设备端回归：一条命令跑完「两进程调用 / service list / service check / 属性读取」
+# 用法：ssh/adb 进设备后  su 2000 sh regression.sh
+cd /data/local/tmp/usbinder || { echo "FAIL: /data/local/tmp/usbinder missing"; exit 1; }
+
+fail=0
+check() {  # $1=名字 $2=期望子串 $3=实际输出
+    case "$3" in
+        *"$2"*) echo "PASS $1" ;;
+        *) echo "FAIL $1 (got: $3)"; fail=1 ;;
+    esac
+}
+
+cleanup() { pkill -x broker; pkill -x server; rm -f /data/local/tmp/usbinder.sock; }
+
+# 1) 自有两进程调用
+cleanup
+setsid ./broker </dev/null >/dev/null 2>&1 &
+sleep 1
+setsid env LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so ./server demo.echo </dev/null >/dev/null 2>&1 &
+sleep 2
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 ./client2 demo.echo hi 2>&1)
+check "client2 echo" "reply=echo:hi" "$out"
+
+# 2) 真实 service list
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 8 /system/bin/service list 2>&1)
+check "service list" "demo.echo" "$out"
+
+# 3) 真实 service check
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 /system/bin/service check demo.echo 2>&1)
+check "service check" "found" "$out"
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 /system/bin/service check no.such.svc 2>&1)
+check "service check missing" "not found" "$out"
+
+# 4) 属性
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libprop_shim.so /system/bin/getprop demo.prop 2>&1)
+check "getprop demo.prop" "usbinder-ok" "$out"
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libprop_shim.so /system/bin/getprop 2>&1 | head -2)
+check "getprop list" "demo.prop" "$out"
+
+cleanup
+[ "$fail" = 0 ] && echo "ALL PASS" || echo "SOME FAILED"
+exit $fail

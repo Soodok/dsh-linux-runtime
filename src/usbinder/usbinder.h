@@ -20,6 +20,13 @@
 #define UB_MAGIC 0x5542494eU   // 'UBIN'
 #define UB_PATH  "/data/local/tmp/usbinder.sock"
 
+// 套接字路径：默认 /data/local/tmp（adb/root 场景），App 里用 USBINDER_SOCK 指到自己的 filesDir
+// （App 进程对 /data/local/tmp 没有写权限，硬编码会导致 broker bind 失败）。
+static inline const char *ub_sock_path(void) {
+    const char *p = getenv("USBINDER_SOCK");
+    return (p && p[0]) ? p : UB_PATH;
+}
+
 // 帧：magic | type | write_size | read_size | write_bytes...
 // type 1 = 一次 write_read 往返
 struct ub_hdr {

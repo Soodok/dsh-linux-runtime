@@ -236,16 +236,16 @@ static void serve_conn(int ci) {
 }
 
 int main(void) {
-    unlink(UB_PATH);
+    unlink(ub_sock_path());
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0) { perror("socket"); return 1; }
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
-    strncpy(sa.sun_path, UB_PATH, sizeof(sa.sun_path) - 1);
+    strncpy(sa.sun_path, ub_sock_path(), sizeof(sa.sun_path) - 1);
     if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) < 0) { perror("bind"); return 1; }
     if (listen(srv, 8) < 0) { perror("listen"); return 1; }
-    fprintf(stderr, "broker ready at %s\n", UB_PATH);
+    fprintf(stderr, "broker ready at %s\n", ub_sock_path());
 
     for (;;) {
         struct pollfd pfd[MAXCONN + 1];

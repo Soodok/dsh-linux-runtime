@@ -9,7 +9,7 @@ int main(int argc, char **argv) {
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
-    strncpy(sa.sun_path, UB_PATH, sizeof(sa.sun_path) - 1);
+    strncpy(sa.sun_path, ub_sock_path(), sizeof(sa.sun_path) - 1);
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) { perror("connect"); return 2; }
 
     // 组装 write buffer：BC_TRANSACTION + transaction_data（parcel 内联在尾部）

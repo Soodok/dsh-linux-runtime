@@ -34,7 +34,7 @@ static int connect_broker(void) {
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
-    strncpy(sa.sun_path, UB_PATH, sizeof(sa.sun_path) - 1);
+    strncpy(sa.sun_path, ub_sock_path(), sizeof(sa.sun_path) - 1);
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
     return fd;
 }

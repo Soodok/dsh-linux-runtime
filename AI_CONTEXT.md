@@ -575,3 +575,90 @@
 **辅助脚本落点**（复验用，非产品代码）：`/data/local/tmp/ldrtest*.sh`，通过 `run-as app.dsh.runtime /system/bin/sh` 执行。
 注意：在 Windows Git Bash 下给 adb 传含 `/data/...` 的命令要加 `MSYS2_ARG_CONV_EXCL='*'`，
 否则 `/data/local/tmp/x.sh` 会被改写成 `C:/Program Files/Git/data/...`（本轮踩过一次）。
+
+---
+
+## 第一百六十五章 · 0.1.25：Termux 观感对齐与两处真缺陷（2026-12-05）
+
+用户第三、四轮反馈集中在四点：切不到 Ubuntu、字体不像 Termux、长按不能选择复制、右滑退出丢现场。
+全部落地，另外顺带查出两个**真缺陷**（不是观感问题）。
+
+### 一、字体：重复的 @font-face 让 Cascadia 从未生效（真缺陷）
+
+terminal.css 里两条 @font-face **同名 DshMono、同字重同字形**。按 CSS 规则后一条覆盖前一条，
+所以 Cascadia 一直没被选中、终端实际渲染的是 DejaVu。
+
+- 修法：两条改成独立 family 名 DshMonoCascadia / DshMonoDejaVu，terminal.js 的
+  FONT_STACK = ['"DshMonoCascadia"', '"DshMonoDejaVu"', 'monospace']。
+- **负对照（像素量测）**：同一行 25 字符（echo 0123456789 Il1O0 ggg）在 1080x2400 截图里量最左/最右亮像素：
+  - 修复后（Cascadia）：x 7 → 905，宽 **898** px
+  - 把 family 名改回同名（复现旧 bug）：x 7 → 930，宽 **923** px
+  - 差 25px / 25 字符 = 每字符 1px，字形确实换了。还原后重新构建。
+
+### 二、/usr/games 不在 PATH：App 侧改 PATH 其实无效（真缺陷）
+
+pkg install cowsay 成功，但敲 cowsay 报 command not found。
+
+- 初判是 App 侧 GuestRuntime.env 的 PATH 缺 /usr/games，在那里加了 —— **无效**。
+- 真因：loader 的 ldr_main 一开始就把 g_force_container_path = 1，首次 exec 时
+  loader_preload() **无条件**把 App 传来的 PATH 换成 DSH_DEFAULT_PATH 宏。App 侧那份 PATH 被丢弃。
+- 取证：终端里 printenv PATH（不用 $PATH，避免被宿主/adb shell 展开）得到
+  /eng/linux-bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  —— 既没有 /usr/games，也不是 App 传的值。
+- 修法：DSH_DEFAULT_PATH 末尾补 /usr/games（loader 里 4 处引用同一个宏，改一处全覆盖）。
+  已验证：printenv PATH 末尾出现 /usr/games，which cowsay 返回 /usr/games/cowsay。
+- **教训**：调用 echo $PATH / echo $VAR 取证时，$ 会先被宿主 bash 展开、再被 adb shell 展开。
+  两次实测都因此得到假结果（一次 Windows 的 PATH、一次 Android 的 PATH），差点据此误判 guest 环境被污染。
+  改用 printenv PATH / which 类命令才拿到真值。
+
+### 三、提示符改成 Termux 风格
+
+Termux 默认 PS1 是「绿色路径 + 亮白 $」，没有 user@host 前缀；本项目此前显示 dsh@localhost:~$，手机屏占掉小半行。
+
+- 先放 /etc/profile.d/00-dsh-prompt.sh —— **无效**：Debian/Ubuntu 的 /root/.bashrc 第 53 行
+  又设一遍 PS1（\\u@\\h:\\w\\$），把 profile.d 的覆盖冲掉。
+- 最终做法：RootfsStore.ensureHelpers() 在 ~/.bashrc **末尾**追加带成对标记的块
+  （# >>> dsh prompt >>>  /  # <<< dsh prompt <<<），重装时整块替换而不是重复追加；
+  尊重 DSH_KEEP_PROMPT，非交互 shell 不动。
+- 实现细节：Files.readString/writeString 是 Java 11 API，编译期直接 Unresolved reference，
+  改用 Files.readAllBytes + newOutputStream。
+- 实测：提示符变成 ~/bin $ 样式的绿路径，cd /usr/local/bin 后同步变化。
+
+### 四、运行时菜单改成可滚动对话框
+
+showRuntimeMenu() 原本是 PopupMenu(this, terminal)，锚点在底部工具条、菜单向下展开，
+7 项在 1080x2400 下只有 MCP 露半行，**Ubuntu terminal 整个在屏幕外** —— 这就是用户
+「怎么改成乌班图呢」一直找不到入口的真因。改成 AlertDialog.setItems 八项列表后完整可见。
+
+### 五、返回键不再销毁会话
+
+onBackPressed 原本调 closeSession() → stopTerminal()，直接停 PTY、清状态。
+改成 moveTaskToBack(true)；onDestroy 里只有 isFinishing 才 stopTerminal()。
+实测：连按两次返回后 app pid 不变，重新进入 scrollback 完整。
+
+### 六、长按选择复制
+
+WebView 长按被系统 callout 吃掉，xterm 选区没启动。改成 isLongClickable=false +
+setOnLongClickListener { true }（交还页面），terminal.js 用 pointerdown 450ms 定时器 →
+term.selectLines，右下角弹 #chip Copy。
+实测：长按 400,220 约 900ms，该行高亮、右下出现绿色 Copy 气泡。
+
+### 交付物与门禁
+
+- 版本 0.1.25 / versionCode 26
+- dist/dsh-linux-runtime-0.1.25-debug.apk，72581072 字节，
+  sha256 e534e9ed1d6ed7cafdb437c7c97d627a508c7efd7a07fc96f3d76d61b3673312
+- dist/SHA256SUMS.txt 三条记录全部 OK（注意必须 LF 换行，CRLF 会让 sha256sum -c 找不到文件）
+- JVM 测试 tests=36 failures=0 skipped=2；git diff --check 干净；
+  MainActivityCompactModeTest.ps1 / TerminalPaneToolbarTest.ps1 均通过
+- 模拟器 dsh36（Android 16 x86_64）端到端：字体、提示符、PATH、pkg search、jobs 空、无 Stopped
+
+### 未完成 / 待验证
+
+- 真机（PLZ110 arm64）本轮改动**尚未复验**，只验证了模拟器；上机前需按上一章口径做包身份对账。
+- pkg mirror 在终端里曾出现「报成功但文件未变」，本轮终测已正常（tuna 写入第 33/41 行）；
+  怀疑是切换发行版瞬间 rootfs 仍在写导致的竞争，未复现，不算已修。
+**真机复验受阻（记录事实）**：本轮结尾尝试把 0.1.25 装到 PLZ110 时，`adb devices` 里该设备已变成
+`192.168.101.21:9000  offline`；`adb disconnect` + 重连均报 `failed to connect`，
+宿主 `ping 192.168.101.21` 丢失率 100%。手机侧网络/休眠状态需用户确认后再上机，
+因此 0.1.25 的真机结论为空，不写成已通过。

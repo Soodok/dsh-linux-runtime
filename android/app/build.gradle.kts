@@ -17,8 +17,8 @@ android {
         minSdk = 29
         // The loader re-executes guest programs from the app-owned rootfs.
         targetSdk = 28
-        versionCode = 24
-        versionName = "0.1.23"
+        versionCode = 26
+        versionName = "0.1.25"
         ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
     }
 

@@ -49,8 +49,12 @@ class TerminalPane(
         override fun dispatchKeyEvent(event: KeyEvent): Boolean =
             handleTerminalKey(event) || super.dispatchKeyEvent(event)
     }.apply {
-        setBackgroundColor(0xff101513.toInt())
+        setBackgroundColor(0xff000000.toInt())
         isFocusableInTouchMode = true
+        // Long-press must not be swallowed by the WebView's own callout; the page
+        // maps the long-press to xterm's selection and shows its own Copy chip.
+        isLongClickable = false
+        setOnLongClickListener { true }
         settings.javaScriptEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = false
@@ -381,8 +385,10 @@ class TerminalPane(
     private companion object {
         const val ROOT = "file:///android_asset/terminal/"
         const val PAGE = "${ROOT}index.html"
-        val ASSETS = (listOf("index.html", "xterm.js", "xterm.css", "addon-fit.js", "terminal.js", "terminal.css"))
-            .map { ROOT + it }.toSet()
+        val ASSETS = (
+            listOf("index.html", "xterm.js", "xterm.css", "addon-fit.js", "terminal.js", "terminal.css") +
+                listOf("fonts/CascadiaMono.ttf", "fonts/DejaVuSansMono.ttf")
+            ).map { ROOT + it }.toSet()
         const val TOOLBAR_BACKGROUND = 0xff141a17.toInt()
         const val KEY_SURFACE = 0xff202822.toInt()
         const val KEY_SELECTED = 0xff2e5745.toInt()

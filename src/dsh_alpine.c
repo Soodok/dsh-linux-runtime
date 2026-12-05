@@ -833,7 +833,14 @@ static int  g_force_container_path;
 // PATH 一律替换成这里的默认值 —— 早先这 4 处硬编码都不含 /eng/bin，于是
 // `dev linux exec` 的容器里 `echo $PATH` 只有发行版目录、`scr` / `dev` 全部
 // not found（真机实测：/eng/bin 里 87 个门脚本都在，就是 PATH 指不到）。
-#define DSH_DEFAULT_PATH "/eng/linux-bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+// ★/usr/games 必须在默认 PATH 里（v0.1.24）。
+//   Debian/Ubuntu 把 sl、cowsay、fortune、bsdgames 这类命令装进 /usr/games，
+//   但**不**把它加进默认 PATH。用户 `pkg install cowsay` 之后敲 cowsay 得到
+//   command not found，看起来像没装上 —— 实测就是这个原因。
+//   注意：App 侧 GuestRuntime.env 里也加过 /usr/games，但**在这里不生效** ——
+//   ldr_main 一开始就把 g_force_container_path 置 1，首次 exec 时无条件用本宏
+//   覆盖掉 App 传来的 PATH（见 loader_preload 里 need_def_path 分支）。
+#define DSH_DEFAULT_PATH "/eng/linux-bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games"
 
 /**
  * 判断一个 PATH 值是不是「Android 宿主那套」。

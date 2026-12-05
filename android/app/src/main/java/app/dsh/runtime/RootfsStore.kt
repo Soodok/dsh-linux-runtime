@@ -113,6 +113,49 @@ class RootfsStore internal constructor(
                     if (Files.exists(backup, NOFOLLOW_LINKS)) installHelper(root, assets, real, name)
                 }
             }
+            // ★Termux 风格提示符（v0.1.25）。
+            //   发行版自带的 /etc/profile 会拼出 dsh@localhost:~$ 这种长提示符，
+            //   手机屏幕上占掉小半行，观感与 Termux 差得远。丢一个 profile.d
+            //   片段覆盖 PS1；文件名用 00- 前缀保证先执行，后面若有人再设仍然生效。
+            //   内容只在交互式 shell 里动手，且尊重 DSH_KEEP_PROMPT。
+            val profileDir = root.resolve("etc/profile.d")
+            if (Files.isDirectory(root.resolve("etc"), NOFOLLOW_LINKS)) {
+                if (!Files.isDirectory(profileDir, NOFOLLOW_LINKS)) Files.createDirectories(profileDir)
+                installHelper(root, assets, profileDir.resolve("00-dsh-prompt.sh"), "prompt")
+            }
+            // ★Termux 风格提示符（v0.1.25），必须写到 ~/.bashrc 末尾。
+            //
+            //   只放 /etc/profile.d 是不够的：Debian/Ubuntu 的 /root/.bashrc 在
+            //   53 行左右**又设一遍** PS1（\u@\h:\w\$），把 profile.d 里的
+            //   覆盖冲掉 —— 实测改完仍显示 dsh@localhost:~$。.bashrc 是登录交互
+            //   shell 最后执行的，追加在末尾才是真正生效的位置。
+            //   用成对标记包住，重装时整块替换而不是重复追加。
+            runCatching {
+                val bashrc = root.resolve("root/.bashrc")
+                val marker = "# >>> dsh prompt >>>"
+                val tail = "# <<< dsh prompt <<<"
+                // Files.readString/writeString 是 Java 11 API，minSdk 上不可用（编译期直接
+                // Unresolved reference），改走 readAllBytes + newOutputStream。
+                val current = if (Files.exists(bashrc, NOFOLLOW_LINKS))
+                    String(Files.readAllBytes(bashrc), Charsets.UTF_8) else ""
+                var base = current
+                if (base.contains(marker) && base.contains(tail)) {
+                    base = base.substring(0, base.indexOf(marker)) +
+                        base.substring(base.indexOf(tail) + tail.length).trimStart('\n')
+                }
+                if (base.isNotEmpty() && !base.endsWith("\n")) base += "\n"
+                val block = listOf(
+                    marker,
+                    "if [ -z \"\${DSH_KEEP_PROMPT:-}\" ]; then",
+                    "    PS1='\\[\\e[0;32m\\]\\w\\[\\e[0m\\] \\[\\e[0;97m\\]\$\\[\\e[0m\\] '",
+                    "fi",
+                    tail,
+                    "",
+                ).joinToString("\n")
+                Files.newOutputStream(bashrc, CREATE, WRITE, TRUNCATE_EXISTING).use {
+                    it.write((base + block).toByteArray(Charsets.UTF_8))
+                }
+            }
             Files.createDirectories(root.resolve("var/lib/dsh/bridge"))
         }
     }

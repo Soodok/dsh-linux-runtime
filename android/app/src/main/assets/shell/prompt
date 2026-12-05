@@ -1,0 +1,15 @@
+# Termux-style prompt for the interactive shell (v0.1.25).
+#
+# Termux 的默认提示符只有「绿色路径 + 亮白 $」，没有 user@host 前缀。
+# 这里的发行版 /etc/profile 会拼出 dsh@localhost:~$ 那种长提示符，
+# 在手机屏幕上占掉小半行、和 Termux 的观感差得远，所以覆盖成 Termux 的样式。
+#
+# 只在交互式 shell 里生效（$- 含 i），且不覆盖用户自己的 PS1。
+case $- in
+    *i*) ;;
+    *) return 0 2>/dev/null || exit 0 ;;
+esac
+if [ -z "${DSH_KEEP_PROMPT:-}" ]; then
+    PS1='\[\e[0;32m\]\w\[\e[0m\] \[\e[0;97m\]$\[\e[0m\] '
+    export PS1
+fi

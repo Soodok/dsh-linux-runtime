@@ -42,7 +42,10 @@ class GuestRuntime(context: Context, val store: RootfsStore) : AutoCloseable {
 
     fun env(distro: Distro, extra: Map<String, String> = emptyMap()): Map<String, String> =
         mapOf(
-            "PATH" to "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+            // /usr/games 也要在 PATH 里：Debian/Ubuntu 把 sl、cowsay、fortune 这类命令
+            // 装进 /usr/games 而不加进默认 PATH，用户 `pkg install sl` 之后敲 sl 会
+            // command not found ，看起来像没装上。
+            "PATH" to "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/usr/games",
             "HOME" to "/root", "USER" to "dsh", "LOGNAME" to "dsh",
             "TMPDIR" to "/tmp", "TERM" to "xterm-256color", "LANG" to "C.UTF-8",
             "DSH_DNS_PORT" to dns.port.toString(), "DISPLAY" to display(distro),

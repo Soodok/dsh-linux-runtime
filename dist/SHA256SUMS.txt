@@ -1,2 +1,3 @@
-9E16288B6AB47B6F541B603ABDFF89174A31E489D0CE7BBCF7171C326F55B6FD  dsh-linux-runtime-0.1.19-debug.apk
-6425B9A70B34FC38A29C5B94FBBCF44A7FDBEA6907DDC4A71436BE5AD6FD0083  dsh-linux-runtime-0.1.23-debug.apk
+9e16288b6ab47b6f541b603abdff89174a31e489d0ce7bbcf7171c326f55b6fd  dsh-linux-runtime-0.1.19-debug.apk
+6425b9a70b34fc38a29c5b94fbbcf44a7fdbea6907ddc4a71436be5ad6fd0083  dsh-linux-runtime-0.1.23-debug.apk
+e534e9ed1d6ed7cafdb437c7c97d627a508c7efd7a07fc96f3d76d61b3673312  dsh-linux-runtime-0.1.25-debug.apk

@@ -317,30 +317,34 @@ class MainActivity : Activity() {
         }
     }
 
+    // ★用对话框而不是 PopupMenu（v0.1.24）。
+    //
+    // 原实现是 PopupMenu(this, terminal)：锚点在整个终端视图的底部工具条上，
+    // 菜单向下展开，7 个条目在手机上根本放不下 —— 实测 1080x2400 下只有
+    // 第一项 "MCP" 露出半行，Ubuntu terminal 整个在屏幕外。
+    // 用户要「换成 Ubuntu」时找不到入口，就是这个原因。
+    // AlertDialog 的列表会自动滚动、永远在屏内，且不依赖锚点位置。
     private fun showRuntimeMenu() {
-        PopupMenu(this, terminal).apply {
-            menu.add(0, MENU_MCP, 0, "MCP")
-            menu.add(0, MENU_ALPINE, 1, "Alpine terminal")
-            menu.add(0, MENU_UBUNTU, 2, "Ubuntu terminal")
-            menu.add(0, MENU_DESKTOP, 3, "Linux desktop")
-            menu.add(0, MENU_MIRROR, 4, "Package mirror")
-            menu.add(0, MENU_STORAGE, 6, "Shared storage")
-            menu.add(0, MENU_ABOUT, 5, "About")
-            menu.add(0, MENU_CLOSE, 5, "Close terminal")
-            setOnMenuItemClickListener { item ->
-                when (item.itemId) {
-                    MENU_MCP -> showMcpDialog()
-                    MENU_ALPINE -> switchDistro(Distro.ALPINE)
-                    MENU_UBUNTU -> switchDistro(Distro.UBUNTU)
-                    MENU_DESKTOP -> openDesktop()
-                    MENU_MIRROR -> showMirrorDialog()
-                    MENU_STORAGE -> requestAllFilesAccess()
-                    MENU_ABOUT -> showAbout()
-                    MENU_CLOSE -> closeSession()
+        val labels = arrayOf(
+            "MCP service", "Alpine terminal", "Ubuntu terminal",
+            "Linux desktop", "Package mirror", "Shared storage", "About", "Close terminal",
+        )
+        AlertDialog.Builder(this)
+            .setTitle(distro.label)
+            .setItems(labels) { _, index ->
+                when (index) {
+                    0 -> showMcpDialog()
+                    1 -> switchDistro(Distro.ALPINE)
+                    2 -> switchDistro(Distro.UBUNTU)
+                    3 -> openDesktop()
+                    4 -> showMirrorDialog()
+                    5 -> requestAllFilesAccess()
+                    6 -> showAbout()
+                    else -> closeSession()
                 }
-                true
             }
-        }.show()
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun showMcpDialog() {
@@ -882,16 +886,21 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (terminalOpen || desktop != null) {
-            closeSession()
-            return
-        }
-        super.onBackPressed()
+        // ★返回键 / 右滑退出 = 回桌面，**不销毁会话**。
+        //
+        // 原先这里调 closeSession()，把 PTY 停掉、状态清空；用户看到的现象是
+        // 「右滑退出之后，原本的东西都会没掉」——包括正在跑的 apt、正在编译的任务。
+        // Termux 的语义是：退到后台进程继续跑，回来还在原处。
+        // 这里改成 moveTaskToBack：Activity 走 onStop 释放 wakelock，
+        // 前台服务（若已开启）继续持有 MCP；回到前台时 onStart 重新拿锁。
+        // 真要结束会话用菜单里的 Close terminal。
+        moveTaskToBack(true)
     }
 
     override fun onDestroy() {
         bridge.close()
-        stopTerminal()
+        // 只有真正结束时才拆会话；isFinishing=false 的场景（系统回收重建）保留现场。
+        if (isFinishing) stopTerminal()
         terminal.destroy()
         stopDesktop()
         worker.execute { runtime.close() }

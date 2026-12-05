@@ -1695,9 +1695,50 @@ static long guest_open(const char *path, long flags) {
 // 会算错基准目录，宁可保持原行为。
 static int dev_passthrough(const char *p);   // 定义在后面（伪文件系统透传）
 
-static int ldr_rel_target(const char *linkpath, const char *target, char *out) {
-    if (!linkpath || !target) return 0;
-    if (linkpath[0] != (char)47 || target[0] != (char)47) return 0;
+static int ldr_rel_target(const char *linkpath_in, const char *target, char *out) {
+    if (!linkpath_in || !target) return 0;
+    if (target[0] != (char)47) return 0;
+    // ★相对 linkpath 必须先补全成 guest 绝对路径（v0.1.25）。
+    //
+    // 早先这里直接 `if (linkpath[0] != '/') return 0;` 放弃处理，后果是
+    // **用相对链接名建链时绝对目标完全不相对化**，内核按宿主根解析：
+    //   cd /tmp && ln -sf /etc/passwd p   ->  readlink p = /etc/passwd
+    //   head -c 12 p                      ->  system_ucent（宿主的 /etc/passwd）
+    // 而 dpkg / apt / update-alternatives 大量使用「cwd + 相对链接名」的写法，
+    // 于是容器里的软链接会静默指向宿主文件系统 —— 比 ENOENT 更隐蔽。
+    // 实测（真机 PLZ110）：绝对链接名 /tmp/pabs 得 ../etc/passwd（正确），
+    // 相对链接名 p 得 /etc/passwd（错误），两个分支行为不一致即本缺陷。
+    //
+    // 补全方式：真实 getcwd 是宿主路径（/data/.../rootfs/ubuntu/tmp），裁掉
+    // rootfs 父目录前缀即得 guest 视角的绝对路径。不做这一步就无从算 ../。
+    char linkbuf[PATH_MAX];
+    const char *linkpath = linkpath_in;
+    if (linkpath_in[0] != (char)47) {
+        char cwdbuf[PATH_MAX];
+        long cn = raw6(SYS_getcwd, (long)cwdbuf, PATH_MAX - 1, 0, 0, 0, 0);
+        if (cn <= 0) return 0;
+        cwdbuf[cn] = 0;
+        int o = 0;
+        if (g_rootfs_host_len > 0 && cn >= g_rootfs_host_len) {
+            int same = 1;
+            for (int k = 0; k < g_rootfs_host_len; k++) {
+                if (cwdbuf[k] != g_rootfs_host[k]) { same = 0; break; }
+            }
+            if (same) {
+                const char *rest = cwdbuf + g_rootfs_host_len;
+                if (*rest == 0) { linkbuf[o++] = (char)47; }
+                else { while (*rest && o < PATH_MAX - 2) linkbuf[o++] = *rest++; }
+            }
+        }
+        if (o == 0) return 0;      // 不在 rootfs 内 → 交给调用方保持原样
+        if (linkbuf[o - 1] != (char)47) linkbuf[o++] = (char)47;
+        const char *rp = linkpath_in;
+        while (*rp == (char)46 && rp[1] == (char)47) rp += 2;
+        while (*rp && o < PATH_MAX - 2) linkbuf[o++] = *rp++;
+        linkbuf[o] = 0;
+        linkpath = linkbuf;
+        if (linkpath[0] != (char)47) return 0;
+    }
     if (bind_map(target, out)) return 0;          // 目标在 bind 挂载点下 → 不改
     if (bind_map(linkpath, out)) return 0;        // 链接在 bind 挂载点下 → 不改
     if (dev_passthrough(target) || dev_passthrough(linkpath)) return 0;

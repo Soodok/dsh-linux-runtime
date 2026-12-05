@@ -662,3 +662,71 @@ term.selectLines，右下角弹 #chip Copy。
 `192.168.101.21:9000  offline`；`adb disconnect` + 重连均报 `failed to connect`，
 宿主 `ping 192.168.101.21` 丢失率 100%。手机侧网络/休眠状态需用户确认后再上机，
 因此 0.1.25 的真机结论为空，不写成已通过。
+
+---
+
+## 第一百六十六章 · 0.1.26：软链接相对化补上「相对链接名」分支（2026-12-05）
+
+### 缺陷
+
+真机（PLZ110 arm64）用 run-as 跑 guest loader 的探针里发现：
+
+- 绝对链接名：`ln -sf /etc/passwd /tmp/pabs` → `readlink` = `../etc/passwd`（正确相对化）
+- 相对链接名：`cd /tmp && ln -sf /etc/passwd p` → `readlink` = `/etc/passwd`（**未相对化**），
+  且 `head -c 12 p` 读出 `system_ucent` —— 这是**安卓宿主的 /etc/passwd**，guest 自己的是 `root:x:0:0:`。
+
+根因：`ldr_rel_target()` 开头是 `if (linkpath[0] != '/' || target[0] != '/') return 0;`，
+**相对链接名直接放弃处理**，绝对目标被原样写进 inode，内核按宿主根解析。
+dpkg / apt / update-alternatives 大量使用「cwd + 相对链接名」写法，所以这个问题的影响面比 ENOENT 更隐蔽 ——
+容器里的软链接会静默指向宿主文件系统。
+
+### 修法
+
+`ldr_rel_target()` 增加前置补全：rel 链接名先用真实 `getcwd()` 拼出宿主绝对路径，
+裁掉 `g_rootfs_host` 前缀得到 guest 视角绝对路径（清理开头的 `./`），再走原有相对化逻辑。
+不在 rootfs 内（getcwd 前缀不匹配）时仍返回 0，保持原行为。
+
+### 验证
+
+- 模拟器 dsh36（Android 16 x86_64），交互终端实跑（同一 /tmp 目录、同一条命令）：
+  - `readlink /tmp/pabs` = `../etc/passwd`
+  - `readlink p` = `../etc/passwd`（修复前是 `/etc/passwd`）
+  - `head -c 12 p` = `root:x:0:0:r`（guest passwd，修复前是宿主的 `system_ucent`）
+- 真机 PLZ110 复验同口径：两分支均为 `../etc/passwd`。
+
+### 交付物与门禁
+
+- 版本 0.1.26 / versionCode 27
+- `dist/dsh-linux-runtime-0.1.26-debug.apk`，`72581892` 字节，
+  sha256 `026fdc80bf09fc0b9cc32e1a4a54f2e064ee60460344a27711d5f029d801da8c`
+- `dist/SHA256SUMS.txt` 四条记录全部 OK
+- JVM tests=36 failures=0 skipped=2；`git diff --check` 干净；两个 PS 检查通过
+
+### 真机侧已完成的独立取证（run-as 直跑 loader，不依赖界面解锁）
+
+本轮手机锁屏（需要密码/指纹），界面无法操作，改用 `run-as` + `/data/local/tmp` 脚本直跑 guest loader：
+
+- Alpine：`printenv PATH` = `/eng/linux-bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games`
+  （末尾 `/usr/games` 已生效）；`SigIgn` = `0000002000380004`（0x380000 三位在，SIGQUIT 位另计）
+- Ubuntu：`printenv PATH` 同上含 `/usr/games`；`SigIgn` = `0000002000380000`（TSTP/TTIN/TTOU 全忽略，
+  SIGQUIT 未被误伤）；连续 5 条 `ls /usr` 输出 `LOOP-OK`，无 Stopped
+- 包身份：设备 base.apk sha256 `e534e9ed…3312` 与本地 0.1.25 产物逐字节一致（0.1.26 安装后需重新对账）
+
+### 待办
+
+- 0.1.26 尚未在真机上安装与对账（手机锁屏且用户在忙），仅在模拟器验证。
+- 提示符：模拟器 Ubuntu 已显示 `~ $` 绿路径；Alpine 的 `/root/.bashrc` 也被写入同一标记块，
+  但 Alpine 走 `/etc/profile` 的 PS1，尚未在 UI 上确认最终形态。
+**真机安装与逐字节对账（0.1.26，2026-12-05）**：手机重新上线后安装成功。
+
+- 设备 `base.apk` sha256 = `026fdc80bf09fc0b9cc32e1a4a54f2e064ee60460344a27711d5f029d801da8c`，
+  与本地 `dist/dsh-linux-runtime-0.1.26-debug.apk` 同值（72581892 字节）；`versionName=0.1.26`、
+  `versionCode=27`、`arm64-v8a`。→ 手机上跑的就是本轮产物。
+- 真机 run-as 直跑 guest loader 的复验结果（手机当时锁屏，界面不可操作，故走这条通道）：
+  - Ubuntu 绝对链接名 `/tmp/pabs` → `readlink` = `../etc/passwd`
+  - Ubuntu 相对链接名 `p` → `readlink` = `../etc/passwd`，`head -c 12 p` = `root:x:0:0:r`
+    （修复前此处是宿主的 `system_ucent`，这正是 0.1.26 修掉的那个缺陷）
+  - `printenv PATH` 末尾含 `/usr/games`；`SigIgn` = `0000002000380000`（TSTP/TTIN/TTOU 全忽略）
+  - `/root/.bashrc` 中 prompt 标记块存在（`grep -c 'dsh prompt'` = 2）
+- 诊断脚本用完已删（`/data/local/tmp/probe*.sh`、`diag.sh` 均已清理）。
+  注：该目录下另有 1600+ 个历史遗留文件，非本轮产生，未动。

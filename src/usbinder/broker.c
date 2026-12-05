@@ -380,6 +380,15 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             int si = find_by_handle((uint32_t)tr.target.handle);
             if (si < 0) { reply_read(g_c[ci].fd, NULL, 0); return 1; }
 
+            // INTERFACE_TRANSACTION 由 broker 直接答（服务端没实现 AIDL descriptor 查询时
+            // libbinder 的 prepareTransaction 会拿不到描述符，返回 -ENOSYS）
+            if (tr.code == B_INTERFACE) {
+                uint8_t ibuf[128];
+                size_t n = put_string16(ibuf, g_c[si].name);
+                send_br_reply(g_c[ci].fd, ibuf, n);
+                return 1;
+            }
+
             size_t flen = 0;
             uint8_t *frame = build_transaction(&tr, parcel, plen, &flen);
             if (!frame) { reply_read(g_c[ci].fd, NULL, 0); return 1; }

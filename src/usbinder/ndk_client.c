@@ -27,10 +27,11 @@ int main(int argc, char** argv) {
     printf("found service, transacting\n");
     fflush(stdout);
 
-    printf("step1 create parcel\n"); fflush(stdout);
+    printf("step1 prepare transaction\n"); fflush(stdout);
     AParcel* in = NULL;
     AParcel* out = NULL;
-    if (AParcel_create(&in) != STATUS_OK) return 3;
+    binder_status_t pst = AIBinder_prepareTransaction(b, &in);
+    if (pst != STATUS_OK) { printf("prepare failed st=%d\n", (int)pst); return 3; }
     AParcel_writeString(in, msg, (int32_t)strlen(msg));
 
     printf("step2 transact\n"); fflush(stdout);

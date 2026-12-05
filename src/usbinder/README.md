@@ -75,6 +75,7 @@ got transaction code=1 len=13
 | 能力 | 状态 | 证据 |
 |---|---|---|
 | 自有两进程事务 | ✅ | `client2 demo.echo hi` → `reply=echo:hi` |
+| AIDL 形态端到端（token+String16） | ✅ | `client_aidl demo.echo hello-aidl` → `status=0 reply=aidl-echo:hello-aidl` |
 | 真实 `/system/bin/service list` | ✅ | `Found 1 services: 0 demo.echo: []` |
 | 真实 `service check` | ✅ | `Service demo.echo: found` / `not found` |
 | 真实 `getprop` 读我们的属性 | ✅ | `getprop demo.prop` → `usbinder-ok`；`getprop` 列出 `[demo.prop]: [usbinder-ok]` |

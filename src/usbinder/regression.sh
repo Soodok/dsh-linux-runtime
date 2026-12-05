@@ -22,6 +22,10 @@ sleep 2
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 ./client2 demo.echo hi 2>&1)
 check "client2 echo" "reply=echo:hi" "$out"
 
+# 1b) AIDL 形态（token + String16 参数）
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 ./client_aidl demo.echo hello-aidl 2>&1)
+check "client_aidl echo" "reply=aidl-echo:hello-aidl" "$out"
+
 # 2) 真实 service list
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 8 /system/bin/service list 2>&1)
 check "service list" "demo.echo" "$out"

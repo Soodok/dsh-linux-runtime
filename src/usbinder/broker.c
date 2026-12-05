@@ -11,6 +11,7 @@
 #include "usbinder.h"
 #include <linux/android/binder.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 
 #define MAXCONN 16
@@ -87,6 +88,7 @@ static uint8_t *build_transaction(const struct binder_transaction_data *in,
 #define B_INTERFACE 0x5f4e5446u   // B_PACK_CHARS('_','N','T','F')
 
 static void dump_hex(const char *tag, const uint8_t *p, size_t n);   // 定义在后部
+static void drop_conn(int ci);                                       // 定义在后部
 
 // AIDL 的 String16：int32 字符数 + UTF-16 字符 + 结尾 0，再按 4 字节对齐
 static size_t put_string16(uint8_t *p, const char *s) {
@@ -461,7 +463,11 @@ static void dump_hex(const char *tag, const uint8_t *p, size_t n) {
 
 static void serve_conn(int ci) {
     struct ub_hdr h;
-    if (ub_read_all(g_c[ci].fd, &h, sizeof(h)) < 0) { return; }
+    if (ub_read_all(g_c[ci].fd, &h, sizeof(h)) < 0) {
+        fprintf(stderr, "conn %d closed\n", ci);
+        drop_conn(ci);
+        return;
+    }
     if (h.magic != UB_MAGIC || h.type != 1) return;
 
     uint8_t *wbuf = NULL;
@@ -505,7 +511,16 @@ static void serve_conn(int ci) {
     free(wbuf);
 }
 
+// 客户端退出后再回包会触发 SIGPIPE，默认动作是直接杀进程 —— 实测第二个客户端会因此挂死
+static void drop_conn(int ci) {
+    close(g_c[ci].fd);
+    for (int i = 0; i < g_c[ci].out_n; i++) free(g_c[ci].out[i]);
+    g_c[ci] = g_c[g_n - 1];
+    g_n--;
+}
+
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
     unlink(ub_sock_path());
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0) { perror("socket"); return 1; }
@@ -550,7 +565,9 @@ int main(void) {
             }
         }
 
-        for (int i = 0; i < g_n; i++) {
+        for (int i = 0; i < MAXCONN; i++) {
+            // serve_conn 可能 drop 连接导致 g_n 变小，必须重新检查
+            if (i >= g_n) break;
             if (pfd[i + 1].revents & POLLIN) serve_conn(i);
         }
     }

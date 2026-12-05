@@ -27,6 +27,34 @@ static inline const char *ub_sock_path(void) {
     return (p && p[0]) ? p : UB_PATH;
 }
 
+// AIDL String16 编码：int32 字符数 + UTF-16 + 结尾 0 + 4 字节对齐
+static inline size_t ub_put_string16(uint8_t *p, const char *s) {
+    size_t len = strlen(s);
+    uint32_t n = (uint32_t)len;
+    memcpy(p, &n, 4);
+    size_t off = 4;
+    for (size_t i = 0; i < len; i++) { p[off++] = (uint8_t)s[i]; p[off++] = 0; }
+    p[off++] = 0; p[off++] = 0;
+    while (off % 4) p[off++] = 0;
+    return off;
+}
+
+// 读一个 String16；返回下一个位置，找不到返回 0
+static inline size_t ub_get_string16(const uint8_t *p, size_t n, size_t at, char *out, size_t cap) {
+    if (at + 4 > n) return 0;
+    uint32_t len; memcpy(&len, p + at, 4);
+    if (len == 0 || len > 256) return 0;
+    size_t need = 4 + ((size_t)len + 1) * 2;
+    if (at + need > n || len + 1 > cap) return 0;
+    for (uint32_t k = 0; k < len; k++) {
+        unsigned ch = (unsigned)(p[at + 4 + k * 2] | (p[at + 5 + k * 2] << 8));
+        if (ch < 32 || ch > 126) return 0;
+        out[k] = (char)ch;
+    }
+    out[len] = 0;
+    return at + ((need + 3) & ~(size_t)3);
+}
+
 // 帧：magic | type | write_size | read_size | write_bytes...
 // type 1 = 一次 write_read 往返
 struct ub_hdr {

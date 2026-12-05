@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <linux/android/binder.h>
+#include "usbinder.h"
 
 static int binder_fd;
 
@@ -96,6 +97,44 @@ int main(int argc, char **argv) {
         size_t mlen = tr.data_size;
         printf("got transaction code=%u len=%zu\n", tr.code, mlen);
         fflush(stdout);
+
+        // 如果请求是 AIDL 形态（首个 String16 是接口描述符），用 AIDL 回复
+        char tok[128], arg[256];
+        size_t after = ub_get_string16(rbuf + poff, mlen, 0, tok, sizeof(tok));
+        size_t after2 = after ? ub_get_string16(rbuf + poff, mlen, after, arg, sizeof(arg)) : 0;
+        if (after && after2) {
+            printf("aidl request token=%s arg=%s\n", tok, arg);
+            fflush(stdout);
+            uint8_t aparcel[512];
+            size_t ao = 0;
+            int32_t st0 = 0;
+            memcpy(aparcel + ao, &st0, 4); ao += 4;
+            char abuf[300];
+            int an = snprintf(abuf, sizeof(abuf), "aidl-echo:%s", arg);
+            ao += ub_put_string16(aparcel + ao, abuf);
+
+            static uint8_t aw[1024];
+            memset(aw, 0, sizeof(aw));
+            uint32_t acmd = BC_REPLY;
+            size_t aoff = 0;
+            memcpy(aw, &acmd, 4); aoff += 4;
+            memcpy(aw + aoff, &aparcel[0], 0);  // 占位，下面统一写
+            uint8_t *ap = aw + 4 + sizeof(struct binder_transaction_data);
+            memcpy(ap, aparcel, ao);
+            struct binder_transaction_data atr;
+            memset(&atr, 0, sizeof(atr));
+            atr.data_size = (binder_size_t)ao;
+            atr.data.ptr.buffer = (binder_uintptr_t)(ap - aw);
+            memcpy(aw + 4, &atr, sizeof(atr));
+            aoff = 4 + sizeof(atr) + ao;
+
+            struct binder_write_read abw;
+            memset(&abw, 0, sizeof(abw));
+            abw.write_size = aoff;
+            abw.write_buffer = (binder_uintptr_t)aw;
+            if (ioctl(binder_fd, BINDER_WRITE_READ, &abw) < 0) { perror("aidl reply"); return 4; }
+            continue;
+        }
 
         char reply[512];
         int rl = snprintf(reply, sizeof(reply), "echo:%s", msg);

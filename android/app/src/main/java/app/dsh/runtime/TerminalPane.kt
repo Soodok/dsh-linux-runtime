@@ -21,6 +21,7 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.TextView
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -42,6 +43,12 @@ class TerminalPane(
     private var loaded = false
     private val keys = LinearLayout(context)
     private val modifiers = mutableMapOf<String, Button>()
+    // 选择操作条：长按选中后从底部弹出，**在 WebView 之外**。
+    //
+    // 早先的 Copy 气泡是页面里的浮动 div，压在 xterm 画布上，触摸事件会和
+    // xterm 自己的监听竞争 —— 实测点它时经常点不到（命中判定落在画布上），
+    // 于是「Copy 按了没反应」。放到 WebView 外就没有层级问题。
+    private val selectionBar = LinearLayout(context)
     private val web: WebView = object : WebView(context) {
         override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean =
             handleTerminalKey(event) || super.dispatchKeyEventPreIme(event)
@@ -83,6 +90,29 @@ class TerminalPane(
             addView(keys)
         }
         addView(toolbar, LayoutParams(LayoutParams.MATCH_PARENT, dp(40)))
+
+        selectionBar.orientation = HORIZONTAL
+        selectionBar.gravity = Gravity.CENTER_VERTICAL
+        selectionBar.setBackgroundColor(SELECTION_BACKGROUND)
+        selectionBar.setPadding(dp(8), dp(4), dp(8), dp(4))
+        selectionBar.visibility = GONE
+        selectionBar.addView(TextView(context).apply {
+            text = "Selection"
+            setTextColor(KEY_TEXT)
+            textSize = 12f
+        }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { gravity = Gravity.CENTER_VERTICAL })
+        for ((label, desc, call) in listOf(
+            Triple("Copy", "Copy selected text", "terminalCopy()"),
+            Triple("All", "Select everything", "terminalSelectAll()"),
+            Triple("\u2715", "Clear selection", "terminalClearSelection()"),
+        )) {
+            selectionBar.addView(createKey(label, desc) { js(call) },
+                LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)).apply {
+                    marginStart = dp(2)
+                    marginEnd = dp(2)
+                })
+        }
+        addView(selectionBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(44)))
 
         for ((label, key) in listOf(
             "Ctrl" to "ctrl",
@@ -160,7 +190,20 @@ class TerminalPane(
         }
     }
 
-    private fun keyButton(text: String, description: String, action: () -> Unit): Button {
+    // ★默认把按钮挂到底部工具条；createKey() 只造不挂，供选择操作条复用。
+    //   早先直接拿 keyButton() 的返回值去 addView(selectionBar)，按钮已经属于
+    //   keys，于是抛 IllegalStateException: The specified child already has a parent
+    //   —— 整个 Activity 起不来（实测崩溃栈指向本文件）。
+    private fun keyButton(text: String, description: String, action: () -> Unit): Button =
+        createKey(text, description, action).also {
+            keys.addView(it, LayoutParams(LayoutParams.WRAP_CONTENT, dp(38)).apply {
+                height = dp(32)
+                marginStart = dp(2)
+                marginEnd = dp(2)
+            })
+        }
+
+    private fun createKey(text: String, description: String, action: () -> Unit): Button {
         val button = Button(context).apply {
             this.text = text
             contentDescription = description
@@ -186,11 +229,6 @@ class TerminalPane(
             ))
             setOnClickListener { action() }
         }
-        keys.addView(button, LayoutParams(LayoutParams.WRAP_CONTENT, dp(38)).apply {
-            height = dp(32)
-            marginStart = dp(2)
-            marginEnd = dp(2)
-        })
         return button
     }
 
@@ -251,6 +289,18 @@ class TerminalPane(
     private fun js(script: String) = web.evaluateJavascript(script, null)
 
     private inner class Bridge {
+        // 把复制结果回吐给页面：页面据此把气泡文字改成 Copied / Copy failed。
+        // 走 evaluateJavascript 而不是 Toast —— Toast 在部分系统上会被输入法盖住，
+        // 而且用户此刻的注意力就在手指旁边的气泡上。
+        private fun reportCopied(ok: Boolean, length: Int) {
+            js("terminalCopied($ok,$length)")
+            post {
+                // 复制成功后收起操作条：选区已消费掉，留着会挡住终端内容。
+                if (ok) selectionBar.visibility = GONE
+                else android.widget.Toast.makeText(context, "Copy failed", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+
         @JavascriptInterface fun ready() {
             post {
                 loaded = true
@@ -265,6 +315,11 @@ class TerminalPane(
                     modifiers.getValue("alt").isSelected = alt
                 }
             }
+        }
+
+        // 选区变化时由页面回调：显示/隐藏原生操作条（v0.1.27）。
+        @JavascriptInterface fun selectionChanged(has: Boolean) {
+            post { selectionBar.visibility = if (has) VISIBLE else GONE }
         }
 
         @JavascriptInterface fun attached(id: Int) {
@@ -283,13 +338,35 @@ class TerminalPane(
             session?.takeIf { it.id == id }?.resize(rows, columns)
         }
 
+        // 长按进入选择模式时给一次短振动（v0.1.27）。
+        // Android 上长按选择的标准反馈就是 haptic，用户靠它确认「已经进选择态了」，
+        // 否则在纯黑背景上很难判断长按有没有生效。
+        @JavascriptInterface fun vibrate(milliseconds: Int) {
+            if (milliseconds !in 1..60) return
+            val haptic = context.getSystemService(android.os.Vibrator::class.java) ?: return
+            if (!haptic.hasVibrator()) return
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                haptic.vibrate(android.os.VibrationEffect.createOneShot(
+                    milliseconds.toLong(), android.os.VibrationEffect.DEFAULT_AMPLITUDE))
+            }
+        }
+
+        // 复制到系统剪贴板（v0.1.27 修）。
+        //
+        // 原实现要求 hasWindowFocus() 才写剪贴板，否则**静默丢弃** —— 用户看到
+        // 点了 Copy 却什么也没复制，也没有任何提示。软键盘弹出、通知栏下拉、
+        // 输入法切换的瞬间窗口都可能短暂失焦，这条守卫会随机吞掉复制。
+        // 改为：不再看焦点，直接写；写完回吐结果给页面，由页面给出可见反馈。
         @JavascriptInterface fun copy(id: Int, text: String) {
-            if (text.length > 65536) return
+            if (text.length > 262144) { reportCopied(false, text.length); return }
             post {
-                if (session?.id == id && hasWindowFocus()) {
+                if (session?.id != id) return@post
+                val ok = runCatching {
                     context.getSystemService(ClipboardManager::class.java)
                         .setPrimaryClip(ClipData.newPlainText("Terminal", text))
-                }
+                    true
+                }.getOrDefault(false)
+                reportCopied(ok, text.length)
             }
         }
     }
@@ -397,6 +474,7 @@ class TerminalPane(
         const val KEY_TEXT = 0xffdce8e1.toInt()
         const val KEY_SELECTED_TEXT = 0xffa5f0c9.toInt()
         const val KEY_RIPPLE = 0x487cdfb4
+        const val SELECTION_BACKGROUND = 0xff1b2a24.toInt()
     }
 }
 

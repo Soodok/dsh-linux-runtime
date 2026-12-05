@@ -47,18 +47,13 @@ html, body {
 .xterm .xterm-viewport::-webkit-scrollbar-track { background: #000000; }
 .xterm .xterm-viewport::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 3px; }
 
-/* Copy chip shown while a long-press selection is active. */
-#chip {
-    position: fixed;
-    right: 8px;
-    bottom: 56px;
-    display: none;
-    padding: 8px 14px;
-    border-radius: 18px;
-    background: #2e5745;
-    color: #a5f0c9;
-    font: 13px "DshMonoCascadia", monospace;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
-    z-index: 10;
+
+/* ★触摸拖动必须交给页面处理（v0.1.27）。
+   Android WebView 默认把竖直拖动当作滚动手势，手指一动就发 pointercancel，
+   我们的 pointermove 根本收不到 —— 表现正是「长按只选中一行，拖不开」。
+   touch-action: none 让浏览器不再接管手势，pointermove 才会连续到达。 */
+#terminal, #terminal .xterm, #terminal .xterm-screen, #terminal .xterm-viewport {
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
 }
-#chip.show { display: block; }

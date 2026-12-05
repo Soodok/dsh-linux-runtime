@@ -730,3 +730,78 @@ dpkg / apt / update-alternatives 大量使用「cwd + 相对链接名」写法�
   - `/root/.bashrc` 中 prompt 标记块存在（`grep -c 'dsh prompt'` = 2）
 - 诊断脚本用完已删（`/data/local/tmp/probe*.sh`、`diag.sh` 均已清理）。
   注：该目录下另有 1600+ 个历史遗留文件，非本轮产生，未动。
+
+---
+
+## 第一百六十七章 · 0.1.27：多行选择与复制（2026-12-05）
+
+用户反馈：「复制太垃圾了，还是只能单行复制，而且缺陷也比较多」。逐条查下来是**四个独立缺陷**叠在一起。
+
+### 一、只能选一行（根因 A：起始行 == 结束行）
+
+原实现是 `term.selectLines(start, start)` —— 起止传同一个行号，所以只选中一行，拖动也不扩。
+改成记录 `anchor`（长按处行首 → 行尾）与手指位置，按 `term.select(col,row,length)` 逐行累加长度。
+
+### 二、长按完全没反应（根因 B：strict mode 下未声明变量）
+
+我在重写手势时用了 `areaRect` / `pressX` / `pressY` 三个变量但**没有声明**。文件顶部是
+`"use strict"`，给未声明变量赋值会抛 ReferenceError，整个 pointerdown 处理器直接抛错，
+长按定时器根本没建立。
+
+取证方法（有效，记下来）：在 pointerdown / 定时器回调 / pointermove / pointerup 各打一行
+`console.log`，用 `adb logcat -d | grep CONSOLE` 看。正常应是 `down → timer fired → move → up`，
+当时只有 `down → up`，`timer fired` 永远不出现 —— 一眼定位。
+
+### 三、拖动时 pointermove 收不到（根因 C：touch-action）
+
+Android WebView 把竖直拖动当滚动手势，手指一动就发 `pointercancel`。CSS 补：
+`#terminal, .xterm, .xterm-screen, .xterm-viewport { touch-action: none; }`。
+
+### 四、Copy 点了没反应 / 静默失败（根因 D：焦点守卫 + 事件竞争）
+
+- 原生 `Bridge.copy()` 原本要求 `hasWindowFocus()` 才写剪贴板，否则**静默丢弃**。
+  软键盘弹出、输入法切换瞬间窗口可能短暂失焦，复制就被吞掉。已去掉该守卫，
+  并回吐结果：成功收起操作条，失败弹 Toast。
+- 页面内的浮动 Copy 气泡压在 xterm 画布上，触摸事件与 xterm 监听竞争，实测经常点不中。
+  改为**原生操作条**（`TerminalPane.selectionBar`，在 WebView 之外，长按后从底部出现），
+  按钮：Copy / All / ✕。浮动气泡与其 CSS/JS 已全部删除。
+
+### 实现过程中踩到的两个坑
+
+1. `keyButton()` 内部已经把按钮 addView 进 `keys`，我又拿返回值 addView 到 selectionBar →
+   `IllegalStateException: The specified child already has a parent`，**Activity 起不来**。
+   拆成 `createKey()`（只造不挂）+ `keyButton()`（造完挂到工具条）。
+2. 合成 `MouseEvent` 驱动 xterm 的 SelectionService 这条路**没走通**：xterm 只认第一下
+   mousedown 的位置，mousemove 不扩选；且 clientX/clientY 与节点偏移两套基准混用会更偏。
+   最终回到自算单元格 + `term.select()`，已在模拟器上稳定选中多行。
+
+### 验证（模拟器 dsh36，用 dist 产物而非工作树 APK）
+
+- `seq 1 8` 输出 8 行，长按第 1 行后向下拖 → 第 1~3 行整行高亮，操作条出现 Selection/Copy/All/✕
+- 点原生 Copy → 选区清除、操作条收起、Gboard 弹出剪贴板提示
+- `dsh-exec clipboard get | od -c` 读回内容确为所选中文本
+
+### 交付物与门禁
+
+- 版本 0.1.27 / versionCode 28
+- `dist/dsh-linux-runtime-0.1.27-debug.apk`，`72589984` 字节，
+  sha256 `83ed6cb4e5a630922a8719f4adfff6a69bb0e229397c8c6228d84c8a0f502171`
+- `dist/SHA256SUMS.txt` 五条记录全部 OK
+- JVM tests=36 failures=0 skipped=2；`git diff --check` 干净；两个 PS 检查通过
+
+### 环境侧记录
+
+- 该测试 AVD（dsh36）上 Play 商店的 "Checking info..." 流程会反复抢前台，导致脚本按键落到错误窗口。
+  已在**该模拟器**上 `pm disable-user com.android.vending` 与 `com.google.android.gms`（可逆，
+  `pm enable` 恢复），未动真机。
+- 期间 system_server 崩溃过两次（`service list` = 0 services），重启模拟器即可恢复。
+
+### 待办
+
+- 真机（PLZ110）0.1.27 尚未安装验证，仅模拟器。
+- 触屏手势在真机上的「长按阈值 450ms」是否合适，需真机实测后再调。
+**真机安装与对账（0.1.27）**：手机重新上线后已安装，设备 `base.apk` sha256 =
+`83ed6cb4e5a630922a8719f4adfff6a69bb0e229397c8c6228d84c8a0f502171`，与本地
+`dist/dsh-linux-runtime-0.1.27-debug.apk` 同值（72589984 字节）；`versionName=0.1.27`、
+`versionCode=28`。→ 手机上跑的就是本轮产物。
+界面层（长按拖选手感、操作条位置）尚未在真机目视确认，仍以模拟器证据为准。

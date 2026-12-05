@@ -1,14 +1,17 @@
 #!/bin/sh
-# build.sh <abi>   —— 用 NDK 交叉编译 broker/client
+# build.sh [x86_64|arm64] —— 编译 broker/client 与 preload shim
 set -e
 ABI="${1:-x86_64}"
 NDK=${NDK:-/e/Android/Sdk/ndk/28.2.13676358}
 case "$ABI" in
-  x86_64)   TARGET=x86_64-linux-android30 ;;
-  arm64)    TARGET=aarch64-linux-android30 ;;
+  x86_64) TARGET=x86_64-linux-android30; DEV=x86_64 ;;
+  arm64)  TARGET=aarch64-linux-android30; DEV=arm64 ;;
   *) echo "usage: $0 x86_64|arm64"; exit 2 ;;
 esac
 CC="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/${TARGET}-clang"
+
 "$CC" -O2 -Wall -Wextra -o "broker-$ABI" broker.c
 "$CC" -O2 -Wall -Wextra -o "client-$ABI" client.c
-ls -l "broker-$ABI" "client-$ABI"
+"$CC" -O2 -Wall -Wextra -o "client_ioctl-$ABI" client_ioctl.c
+"$CC" -O2 -Wall -Wextra -shared -fPIC -o "libbinder_shim-$ABI.so" shim.c -ldl
+ls -l broker-$ABI client-$ABI client_ioctl-$ABI libbinder_shim-$ABI.so

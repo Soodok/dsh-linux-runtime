@@ -27,6 +27,24 @@ pong:hello-usbinder
 - 命令：`BC_TRANSACTION` / `BC_FREE_BUFFER` / looper 类命令；回复 `BR_REPLY`
 - 当前服务端只做 echo，没有服务注册表
 
+## 透明转发（2026-12-05 已跑通）
+
+`LD_PRELOAD=libbinder_shim.so` 后，真实 Android 进程形状的调用被接住：
+
+```
+$ su 2000 sh -c 'cd /data/local/tmp/usbinder; LD_PRELOAD=./libbinder_shim.so ./client_ioctl hello-ioctl'
+binder protocol version = 8
+cmd=0x80407203 code=0 reply=pong:hello-ioctl
+```
+
+- `open("/dev/binder")` / `openat` → 连 broker，返回代理 fd
+- `ioctl(BINDER_VERSION)` → 本地回 8
+- `ioctl(BINDER_WRITE_READ)` → 整帧转发，回包写回 guest 的 read buffer
+- `mmap(binder fd)` → 匿名映射（binder 只拿它当通知缓冲）
+
+坑：shim 里**不能用 `dlsym(RTLD_NEXT)` 取真实现**——dlsym 自身可能触发 ioctl/mmap，
+在 preload 里递归会死锁（实测整条命令无输出）。一律改用 `syscall()`。
+
 ## 下一步
 
 1. 服务注册表：按 `handle`/`interface name` 路由到不同 handler，替代 echo；

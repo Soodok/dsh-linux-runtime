@@ -69,6 +69,38 @@ got transaction code=1 len=13
 这就是 Android 服务模型的最小闭环：**注册 → 查询 → 事务 → 回包**，全程走真实
 `BC_TRANSACTION`/`BR_TRANSACTION`/`BC_REPLY`/`BR_REPLY` 命令字。
 
+
+## 当前状态（2026-12-05 夜）
+
+| 能力 | 状态 | 证据 |
+|---|---|---|
+| 自有两进程事务 | ✅ | `client2 demo.echo hi` → `reply=echo:hi` |
+| 真实 `/system/bin/service list` | ✅ | `Found 1 services: 0 demo.echo: []` |
+| 真实 `service check` | ✅ | `Service demo.echo: found` / `not found` |
+| 真实 `getprop` 读我们的属性 | ✅ | `getprop demo.prop` → `usbinder-ok`；`getprop` 列出 `[demo.prop]: [usbinder-ok]` |
+| AIDL 服务注册（libbinder_ndk） | ⚠️ 注册成功，线程池随后 abort | 见 dsh-android 计划文档 |
+| NDK 客户端事务 | ❌ `AIBinder_transact` = -22 | 真实 binder 上同样复现 ⇒ 客户端用法问题 |
+| 完整 guest（init/zygote/system_server） | ❌ 未开始 | 需系统级 syscall 服务器 |
+
+## 一条命令验收（设备上）
+
+```
+adb push * /data/local/tmp/usbinder/
+adb shell "su 2000 sh /data/local/tmp/usbinder/regression.sh"
+# → PASS client2 echo / service list / service check / check missing / getprop ... ALL PASS
+```
+
+负对照：把 `libbinder_shim.so` 改名再跑，必须出现 FAIL（脚本判据是精确短语，
+避免 `"found"` 被 `"not found"` 假绿——这个坑真实踩过）。
+
+## 关键常量（本机实测，不要照抄头文件）
+
+- `BR_SPAWN_LOOPER` = **0x720c**（NDK 头里是 0x720d）
+- 事务码：`addService`=**5**、`getService`=**4**、`checkService`=**2**、`listServices`=**6**
+- `getService/checkService` 回复 = **52 字节 + 双偏移 `[20, 0]`**
+- `bwr.write_consumed` 必须上报，否则 libbinder 会把同一批命令反复追加重发
+- 属性接管必须独立成 `libprop_shim.so`，混进 binder shim 会让 `service` 启动卡死
+
 ## 下一步
 
 1. 服务注册表：按 `handle`/`interface name` 路由到不同 handler，替代 echo；

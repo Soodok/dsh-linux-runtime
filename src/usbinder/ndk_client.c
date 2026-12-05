@@ -30,8 +30,8 @@ int main(int argc, char** argv) {
     printf("step1 prepare transaction\n"); fflush(stdout);
     AParcel* in = NULL;
     AParcel* out = NULL;
-    binder_status_t pst = AIBinder_prepareTransaction(b, &in);
-    if (pst != STATUS_OK) { printf("prepare failed st=%d\n", (int)pst); return 3; }
+    in = AParcel_create();
+    if (!in) { printf("AParcel_create failed\n"); return 3; }
     AParcel_writeString(in, msg, (int32_t)strlen(msg));
 
     printf("step2 transact\n"); fflush(stdout);

@@ -28,7 +28,7 @@ check "service list" "demo.echo" "$out"
 
 # 3) 真实 service check
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 /system/bin/service check demo.echo 2>&1)
-check "service check" "found" "$out"
+check "service check" "Service demo.echo: found" "$out"
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 /system/bin/service check no.such.svc 2>&1)
 check "service check missing" "not found" "$out"
 

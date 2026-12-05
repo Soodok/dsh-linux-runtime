@@ -2349,6 +2349,19 @@ dshgui vm-console                         # 交互式串口控制台
 状态文件由 `pid:port` 扩成 `pid:monitor:serial`；旧的 `pid:port` 会被判成
 「没有串口」并提示重新 vm-start（不做静默降级）。
 
+vm-start 现在也接受通用 guest 参数（不再只认 Android-x86 ISO）：
+
+```
+dshgui vm-start --kernel /boot/vmlinuz-lts --initrd /boot/initramfs-lts \
+                --disk /tmp/alpine.img \
+                --append "console=ttyS0,115200 root=/dev/vda rw"
+```
+
+- qemu 二进制按宿主架构推导：`qemu-system-$(uname -m)`（arm64 手机上是
+  `qemu-system-aarch64`），可用 `DSH_VM_QEMU` 覆盖；
+- 参数用 positional 数组拼装，`--append` 里的空格不会被切词；
+- 没有 `setsid` 时退化为普通后台进程（MSYS/精简 rootfs 常见）。
+
 ### 判据（只认这一条）
 
 `vm-exec 'uname -a'` 必须打印出 guest 的 `Linux ...` 行，**不依赖截图、不依赖 OCR**。

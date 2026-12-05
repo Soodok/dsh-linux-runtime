@@ -223,12 +223,16 @@ vm_port_free() {
 }
 
 cmd_vm_start() {
-    mem=768; vga=std; iso=""
+    mem=768; vga=std; iso=""; kernel=""; initrd=""; append=""; disk="";
     while [ $# -gt 0 ]; do
         case "$1" in
             --mem) mem="$2"; shift 2 ;;
             --vga) vga="$2"; shift 2 ;;
             --iso) iso="$2"; shift 2 ;;
+            --kernel) kernel="$2"; shift 2 ;;
+            --initrd) initrd="$2"; shift 2 ;;
+            --append) append="$2"; shift 2 ;;
+            --disk) disk="$2"; shift 2 ;;
             *) echo "dshgui vm-start: 未知参数 $1" >&2; exit 1 ;;
         esac
     done
@@ -236,8 +240,11 @@ cmd_vm_start() {
         echo "already-running pid=$VM_PID port=$VM_PORT"
         return 0
     fi
-    have_bin qemu-system-x86_64 || {
-        echo "dshgui: 缺少 qemu（apk add qemu-system-x86_64）" >&2; exit 2; }
+    # 通用性：不能写死 x86_64 —— arm64 手机上只有 qemu-system-aarch64。
+    # DSH_VM_QEMU 可覆盖（交叉测试/自定义 qemu 路径）。
+    vm_qemu="${DSH_VM_QEMU:-qemu-system-$(uname -m)}"
+    have_bin "$vm_qemu" || {
+        echo "dshgui: 缺少 $vm_qemu（apk add $vm_qemu）" >&2; exit 2; }
 
     port=""
     for cand in "${DSH_VM_MON:-4492}" 4493 4494 4495 4496 4497 4498 4499 4500 4501 4502; do
@@ -253,28 +260,49 @@ cmd_vm_start() {
     [ -n "$serport" ] || { echo "dshgui: 找不到空闲串口端口" >&2; exit 3; }
 
     cd /tmp || exit 3
+
+    # 参数用 positional 拼，而不是拼字符串：--append 里有空格，
+    # 拼成字符串再 $var 展开会被切词（内核参数就废了）。
+    #
+    # ★必须带 usb-ehci + usb-tablet：
+    #   默认 QEMU 不给 guest 鼠标设备，
+    #   guest 里 /proc/bus/input/devices 只有键盘。
+    #   是 usb-ehci 不是 qemu-xhci —— 后者在
+    #   TCG+SeaBIOS 下内核枚举不到。
+    set -- -m "$mem" -vga "$vga" -display none \
+        -monitor "tcp:127.0.0.1:$port,server,nowait" \
+        -serial "tcp:127.0.0.1:$serport,server=on,wait=off" \
+        -device usb-ehci -device usb-tablet,id=tab0 \
+        -accel tcg
+
     if [ -n "$iso" ]; then
- # ★必须带 usb-ehci + usb-tablet：
- #   默认 QEMU 不给 guest 鼠标设备，
- #   guest 里 /proc/bus/input/devices 只有键盘。
- #   是 usb-ehci 不是 qemu-xhci —— 后者在
- #   TCG+SeaBIOS 下内核枚举不到。
-        setsid qemu-system-x86_64 -m "$mem" -vga "$vga" -display none \
-            -monitor "tcp:127.0.0.1:$port,server,nowait" \
-            -serial "tcp:127.0.0.1:$serport,server=on,wait=off" \
-            -device usb-ehci -device usb-tablet,id=tab0 \
-            -accel tcg -cdrom "$iso" >"$VM_LOG" 2>&1 &
+        set -- "$@" -cdrom "$iso"
+    elif [ -n "$kernel" ]; then
+        set -- "$@" -kernel "$kernel"
+        [ -n "$initrd" ] && set -- "$@" -initrd "$initrd"
+        [ -n "$append" ] || append="console=tty0 console=ttyS0,115200 root=/dev/vda rw"
+        set -- "$@" -append "$append"
+        if [ -n "$disk" ]; then
+            set -- "$@" -drive "file=$disk,if=none,id=vda,format=raw" \
+                     -device virtio-blk-pci,drive=vda
+        fi
+        set -- "$@" -L /usr/share/qemu
     else
         [ -f /tmp/q.gz ] || {
-            echo "dshgui: 缺 /tmp/q.gz（先跑 qemu_boot.sh 生成 initrd，或用 --iso）" >&2
+            echo "dshgui: 缺 /tmp/q.gz（先跑 qemu_boot.sh 生成 initrd，或用 --iso / --kernel）" >&2
             exit 3; }
-        setsid qemu-system-x86_64 -m "$mem" -kernel /boot/vmlinuz-lts \
-            -initrd /tmp/q.gz -append "console=tty0 console=ttyS0,115200 rdinit=/init" \
-            -vga "$vga" -display none \
-            -monitor "tcp:127.0.0.1:$port,server,nowait" \
-            -serial "tcp:127.0.0.1:$serport,server=on,wait=off" \
-            -device usb-ehci -device usb-tablet,id=tab0 \
-            -accel tcg -L /usr/share/qemu >"$VM_LOG" 2>&1 &
+        set -- "$@" -kernel /boot/vmlinuz-lts -initrd /tmp/q.gz \
+            -append "console=tty0 console=ttyS0,115200 rdinit=/init" \
+            -L /usr/share/qemu
+    fi
+
+    # setsid 让 VM 脱离当前会话（容器里退出终端不会带走它）。
+    # 但 MSYS/精简 rootfs 里可能没有 setsid —— 那时退化成普通后台进程，
+    # 否则会得到「命令找不到 → 虚拟机起不来」这种与环境无关的假故障。
+    if have_bin setsid; then
+        setsid "$vm_qemu" "$@" >"$VM_LOG" 2>&1 &
+    else
+        "$vm_qemu" "$@" >"$VM_LOG" 2>&1 &
     fi
     vpid=$!
     echo "$vpid:$port:$serport" > "$VM_STATE"

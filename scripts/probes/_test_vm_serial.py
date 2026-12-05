@@ -120,6 +120,39 @@ def main():
         r = run(base_env(stub3, state3), ["vm-exec"])
         check("V5 空命令 → exit 1", r.returncode == 1, "rc=%d" % r.returncode)
 
+        # V8: qemu 二进制按宿主架构推导；DSH_VM_QEMU 覆盖生效且缺失时明确报名字
+        env8 = base_env(stub, state)
+        env8["DSH_VM_QEMU"] = "qemu-system-nonexistent"
+        r = run(env8, ["vm-start"])
+        check("V8 缺 qemu → exit 2", r.returncode == 2, "rc=%d err=%s" % (r.returncode, (r.stderr or "").strip()[:80]))
+        check("V8 报出二进制名", "qemu-system-nonexistent" in (r.stderr or ""), (r.stderr or "").strip()[:80])
+
+        # V9: 通用 guest 参数（--kernel/--initrd/--append/--disk）必须原样落到 qemu argv
+        #     用假 qemu 记录 argv：这是"拼参数"这一层唯一能离线验证的地方。
+        argsfile = os.path.join(tmp, "qemu-args.txt")
+        qdir = tempfile.mkdtemp(prefix="dshguiprobe-qemu-")
+        qemu = os.path.join(qdir, "qemu-system-stub")
+        with open(qemu, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsfile + "'\nsleep 60\n")
+        os.chmod(qemu, 0o755)
+        env9 = base_env(stub, os.path.join(tmp, "boot.state"))
+        env9["DSH_VM_QEMU"] = qemu
+        env9["DSH_VM_MON"] = "4591"
+        env9["DSH_VM_SER"] = "4592"
+        r = run(env9, ["vm-start", "--kernel", "/tmp/vmlinuz-lts", "--initrd", "/tmp/initrd.img",
+                       "--append", "console=ttyS0,115200 root=/dev/vda rw", "--disk", "/tmp/guest.img"])
+        argv = ""
+        if os.path.exists(argsfile):
+            argv = open(argsfile, encoding="utf-8", errors="replace").read()
+        check("V9 exit 0", r.returncode == 0, "rc=%d err=%s" % (r.returncode, (r.stderr or "").strip()[:80]))
+        check("V9 argv 带 -kernel", "-kernel" in argv, argv[:120])
+        check("V9 argv 带 --append 原文（含空格不被切词）",
+              "console=ttyS0,115200 root=/dev/vda rw" in argv, argv[:200])
+        check("V9 argv 带 virtio-blk 盘", "virtio-blk-pci" in argv and "/tmp/guest.img" in argv, argv[:200])
+        check("V9 argv 带串口", "tcp:127.0.0.1:4592" in argv, argv[:200])
+        # 清理 stub qemu
+        subprocess.run(["sh", "-c", "kill -9 $(cat '" + os.path.join(tmp, "boot.state") + "' 2>/dev/null | cut -d: -f1) 2>/dev/null"])
+
         # V6: vm-log 无文件
         env6 = base_env(stub, state3)
         env6["DSH_VM_LOG"] = os.path.join(tmp, "nope.log")

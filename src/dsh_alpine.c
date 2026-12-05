@@ -674,6 +674,43 @@ static void cleaner_start(void) {
 // 请 cleaner 代跑一个宿主真实路径的 bionic 程序，返回它的退出码
 // ★cleaner 原地 execve，PID 不变，所以这里直接 wait4(g_cleaner_pid) 就是目标程序的
 //   真实退出状态 —— 无需回执管道，也不会因为 close_fds / 高位 fd 被回收而失效。
+// ===== 用户态 binder 代理的自动注入 =====
+// 为什么放在这里：bionic 二进制走 cleaner_exec 直通内核（不经我们的装载），
+// 所以 shim 只能靠环境变量 LD_PRELOAD 让 bionic 的 linker64 自己加载。
+// 触发条件：容器环境里有 DSH_BINDER_SHIM=<宿主路径>，且用户没有自己设 LD_PRELOAD。
+// 失败的代价：shim 加载失败时 bionic 会打一行 warning，其余行为不变。
+static void scopy_(char *d, const char *s);   // 定义在文件后部，这里先用
+
+static char  g_shim_env[PATH_MAX + 32];
+static char *g_envp_preload[160];
+
+static int starts_with_(const char *s, const char *p) {
+    while (*p) { if (*s++ != *p++) return 0; }
+    return 1;
+}
+
+static char **envp_with_binder_shim(char **genvp) {
+    if (!genvp) return genvp;
+    const char *shim = 0;
+    int n = 0;
+    for (; genvp[n]; n++) {
+        const char *e = genvp[n];
+        if (starts_with_(e, "LD_PRELOAD=")) return genvp;      // 尊重用户显式设置
+        if (starts_with_(e, "DSH_BINDER_SHIM=")) shim = e + 17;
+        if (n >= 150) return genvp;
+    }
+    if (!shim || !shim[0]) return genvp;
+    int k = 0;
+    for (; k < n; k++) g_envp_preload[k] = genvp[k];
+    scopy_(g_shim_env, "LD_PRELOAD=");
+    char *d = g_shim_env + 11;
+    for (const char *s = shim; *s && d < g_shim_env + sizeof(g_shim_env) - 1; ) *d++ = *s++;
+    *d = 0;
+    g_envp_preload[k++] = g_shim_env;
+    g_envp_preload[k] = 0;
+    return g_envp_preload;
+}
+
 static int cleaner_exec(const char *hostpath, char **gargv, char **genv_cur) {
     // ★状态无效时**现找**，不直接 return -1。
     //
@@ -2567,7 +2604,7 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             // SIGSYS handler，第一个被 TRAP 的 syscall 会直接杀掉它。
             // 交给 filter-free 的 cleaner 代跑，拿回退出码后本进程以同码退出。
 
-            int rc2 = cleaner_exec(hp, gargv, genvp);
+            int rc2 = cleaner_exec(hp, gargv, envp_with_binder_shim(genvp));
             if (rc2 >= 0) raw6(SYS_exit_group /*exit_group*/, rc2, 0, 0, 0, 0, 0);
             ldr_puts("BIONIC: cleaner_exec FAIL");
             r[0] = (unsigned long long)(-ENOENT);

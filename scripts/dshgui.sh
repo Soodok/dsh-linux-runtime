@@ -27,8 +27,16 @@
 #   dshgui vm-key <k...>      注入按键（如 vm-key h e l l o）
 #   dshgui vm-click <x> <y>   注入鼠标点击
 #   dshgui vm-type <text>     注入文本（逐字符转 sendkey）
+#   dshgui vm-log [n]         读 QEMU 进程日志（最后 n 行，默认 40）
+#   dshgui vm-exec <cmd...>   在 guest 里执行一条命令并把文本读回来（走串口）
+#   dshgui vm-console         连到 guest 串口控制台（交互；Ctrl-] 退出）
 #
 # ※ 虚拟机与 X11 是两套独立环境：vm-* 不需要 dshgui start，可同时使用。
+#
+# ※ vm-exec / vm-console 的前提：guest 在 ttyS0 上有 getty 或 shell。
+#   Alpine guest 的 /etc/inittab 里要有：
+#     ttyS0::respawn:/sbin/getty -L 115200 ttyS0 vt100
+#   内核 cmdline 要有 console=ttyS0,115200（vm-start 已默认带上）。
 #
 # 环境变量：
 #   DSH_DISPLAY  默认 :99
@@ -189,13 +197,16 @@ cmd_key() {
 #   必须用相对名，靠 QEMU 进程的 cwd（这里是 /tmp）定位。
 # ============================================================
 
-VM_STATE=/tmp/dshgui-vm.state          # 内容 "pid:port"
+# 状态/日志路径可用环境变量覆盖：探针要在宿主上跑，不能碰设备上的真状态。
+VM_STATE="${DSH_VM_STATE:-/tmp/dshgui-vm.state}"   # 内容 "pid:monitor_port:serial_port"（第三段可空）
 VM_SHOT=dshgui-vm-shot.ppm             # screendump 中转（相对名！别改成绝对路径）
+VM_LOG="${DSH_VM_LOG:-/tmp/dshgui-vm.log}"         # QEMU 进程自身的 stderr/stdout
 
 vm_load() {
     [ -f "$VM_STATE" ] || return 4
     VM_PID=$(cut -d: -f1 "$VM_STATE" 2>/dev/null)
     VM_PORT=$(cut -d: -f2 "$VM_STATE" 2>/dev/null)
+    VM_SER=$(cut -d: -f3 "$VM_STATE" 2>/dev/null || true)
     [ -n "${VM_PID:-}" ] && [ -n "${VM_PORT:-}" ] || return 4
     kill -0 "$VM_PID" 2>/dev/null || return 4
     return 0
@@ -234,6 +245,13 @@ cmd_vm_start() {
     done
     [ -n "$port" ] || { echo "dshgui: 找不到空闲 monitor 端口" >&2; exit 3; }
 
+    # 串口端口：与 monitor 分开扫，避免和上一条抢同一段
+    serport=""
+    for cand in "${DSH_VM_SER:-4512}" 4513 4514 4515 4516 4517 4518 4519 4520 4521 4522; do
+        if vm_port_free "$cand"; then serport="$cand"; break; fi
+    done
+    [ -n "$serport" ] || { echo "dshgui: 找不到空闲串口端口" >&2; exit 3; }
+
     cd /tmp || exit 3
     if [ -n "$iso" ]; then
  # ★必须带 usb-ehci + usb-tablet：
@@ -243,33 +261,35 @@ cmd_vm_start() {
  #   TCG+SeaBIOS 下内核枚举不到。
         setsid qemu-system-x86_64 -m "$mem" -vga "$vga" -display none \
             -monitor "tcp:127.0.0.1:$port,server,nowait" \
+            -serial "tcp:127.0.0.1:$serport,server=on,wait=off" \
             -device usb-ehci -device usb-tablet,id=tab0 \
-            -accel tcg -cdrom "$iso" >/tmp/dshgui-vm.log 2>&1 &
+            -accel tcg -cdrom "$iso" >"$VM_LOG" 2>&1 &
     else
         [ -f /tmp/q.gz ] || {
             echo "dshgui: 缺 /tmp/q.gz（先跑 qemu_boot.sh 生成 initrd，或用 --iso）" >&2
             exit 3; }
         setsid qemu-system-x86_64 -m "$mem" -kernel /boot/vmlinuz-lts \
-            -initrd /tmp/q.gz -append "console=tty0 rdinit=/init" \
+            -initrd /tmp/q.gz -append "console=tty0 console=ttyS0,115200 rdinit=/init" \
             -vga "$vga" -display none \
             -monitor "tcp:127.0.0.1:$port,server,nowait" \
+            -serial "tcp:127.0.0.1:$serport,server=on,wait=off" \
             -device usb-ehci -device usb-tablet,id=tab0 \
-            -accel tcg -L /usr/share/qemu >/tmp/dshgui-vm.log 2>&1 &
+            -accel tcg -L /usr/share/qemu >"$VM_LOG" 2>&1 &
     fi
     vpid=$!
-    echo "$vpid:$port" > "$VM_STATE"
+    echo "$vpid:$port:$serport" > "$VM_STATE"
 
     i=0
     while [ $i -lt 50 ]; do
         if have_bin netstat && netstat -ltn 2>/dev/null | grep -q ":$port "; then
-            echo "started pid=$vpid monitor=127.0.0.1:$port"
+            echo "started pid=$vpid monitor=127.0.0.1:$port serial=127.0.0.1:$serport"
             return 0
         fi
         sleep 0.2
         i=$((i+1))
     done
     if kill -0 "$vpid" 2>/dev/null; then
-        echo "started pid=$vpid monitor=127.0.0.1:$port (netstat 不可用，端口未确认)"
+        echo "started pid=$vpid monitor=127.0.0.1:$port serial=127.0.0.1:$serport (netstat 不可用，端口未确认)"
         return 0
     fi
     echo "dshgui: 虚拟机起不来，日志：" >&2
@@ -390,6 +410,68 @@ cmd_vm_click() {
     echo "clicked $1,$2"
 }
 
+# ---- 串口文本通道（AI 调试 guest 的唯一可靠回路）----------------------
+#
+# 为什么必须有这一组：screendump 只能证明"画出来了"，读不到一个字。
+# 调试靠的是文本：内核日志、getty、shell 输出。所以 vm-start 固定给
+# ttyS0 开一个 TCP 串口，vm-exec 往里写命令、把回显和输出读回来。
+#
+# 判据（验收只看这条）：vm-exec 'uname -a' 必须打印出 guest 的
+# "Linux ..." 行，且不依赖截图、不依赖 OCR。
+
+cmd_vm_log() {
+    n="${1:-40}"
+    if [ ! -f "$VM_LOG" ]; then
+        echo "dshgui: 还没有 $VM_LOG（虚拟机没起过？）" >&2
+        exit 3
+    fi
+    tail -n "$n" "$VM_LOG"
+}
+
+# 从串口原始字节里剥 ANSI 转义与 CR；纯文本化交给 sed，别在 awk 里做。
+vm_strip_ansi() {
+    esc=$(printf '\033')
+    sed -e "s/${esc}\[[0-9;?]*[a-zA-Z]//g" -e 's/${esc}\][^\007]*\007//g' -e 's/\r$//'
+}
+
+cmd_vm_exec() {
+    [ $# -ge 1 ] || { echo "用法: dshgui vm-exec <命令>..." >&2; exit 1; }
+    vm_load || { echo "dshgui: 虚拟机未启动（先跑 dshgui vm-start）" >&2; exit 4; }
+    if [ -z "${VM_SER:-}" ]; then
+        echo "dshgui: 这台 VM 没串口（状态文件是旧格式）；vm-stop 后重新 vm-start" >&2
+        exit 3
+    fi
+    have_bin nc || { echo "dshgui: 缺少 nc（apk add netcat-openbsd）" >&2; exit 2; }
+
+    cmdline="$*"
+    marker="__DSH_EOF_$$_$(date +%s)__"
+    printf '%s\necho %s\n' "$cmdline" "$marker" > /tmp/dshgui-vm-cmd.txt
+
+    # -q 8：写完等 8 秒再断开。QEMU 的串口是长连接，不设 -q 会一直挂着。
+    raw=$(timeout 20 sh -c "nc -q 8 127.0.0.1 $VM_SER < /tmp/dshgui-vm-cmd.txt" 2>/dev/null || true)
+
+    printf '%s\n' "$raw" | vm_strip_ansi | awk -v m="$marker" '
+        index($0, m) { found=1; exit }
+        NR == 1 { next }
+        { print }
+        END { if (!found) exit 7 }
+    '
+    rc=$?
+    if [ "$rc" -eq 7 ]; then
+        echo "dshgui: 串口没回 marker —— guest 的 ttyS0 上没有 shell/getty？" >&2
+        echo "  检查 guest /etc/inittab 是否有: ttyS0::respawn:/sbin/getty -L 115200 ttyS0 vt100" >&2
+        exit 7
+    fi
+}
+
+cmd_vm_console() {
+    vm_load || { echo "dshgui: 虚拟机未启动（先跑 dshgui vm-start）" >&2; exit 4; }
+    [ -n "${VM_SER:-}" ] || { echo "dshgui: 这台 VM 没串口" >&2; exit 3; }
+    have_bin nc || { echo "dshgui: 缺少 nc（apk add netcat-openbsd）" >&2; exit 2; }
+    echo "已连上 guest 串口 127.0.0.1:$VM_SER（Ctrl-C 退出）" >&2
+    exec nc 127.0.0.1 "$VM_SER"
+}
+
 # ---- 真实图形界面软件演示 ----------------------------------------------
 # 为什么单独一组：xterm/xcalc 这类是「最小 X11 客户端」，只能证明 X 协议通；
 # NetSurf 与 Geany 是**真实桌面应用**（自带 HTML/CSS 引擎、GTK 控件树、
@@ -477,6 +559,9 @@ case "${1:-}" in
     vm-key)     shift; cmd_vm_key "$@" ;;
     vm-type)    shift; cmd_vm_type "$@" ;;
     vm-click)   shift; cmd_vm_click "$@" ;;
+    vm-log)     shift; cmd_vm_log "$@" ;;
+    vm-exec)    shift; cmd_vm_exec "$@" ;;
+    vm-console) shift; cmd_vm_console "$@" ;;
     *)
         sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
         exit 1

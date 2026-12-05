@@ -45,6 +45,30 @@ cmd=0x80407203 code=0 reply=pong:hello-ioctl
 坑：shim 里**不能用 `dlsym(RTLD_NEXT)` 取真实现**——dlsym 自身可能触发 ioctl/mmap，
 在 preload 里递归会死锁（实测整条命令无输出）。一律改用 `syscall()`。
 
+## 服务注册表 + 双进程调用（2026-12-05 已跑通）
+
+broker 现在扮演 Android 的 servicemanager（handle 0）：
+
+| code | 语义 |
+|---|---|
+| 1 | GET_SERVICE（parcel: 名字）→ 回 handle |
+| 2 | CHECK_SERVICE |
+| 3 | ADD_SERVICE（注册者会拿到 handle，之后等 BR_TRANSACTION） |
+
+实测（uid 2000，非 root）：
+
+```
+$ ./server demo.echo &          # 注册并等待
+registered demo.echo as handle 1
+$ ./client2 demo.echo hello-service
+service=demo.echo handle=1 reply=echo:hello-service
+--- server ---
+got transaction code=1 len=13
+```
+
+这就是 Android 服务模型的最小闭环：**注册 → 查询 → 事务 → 回包**，全程走真实
+`BC_TRANSACTION`/`BR_TRANSACTION`/`BC_REPLY`/`BR_REPLY` 命令字。
+
 ## 下一步
 
 1. 服务注册表：按 `handle`/`interface name` 路由到不同 handler，替代 echo；

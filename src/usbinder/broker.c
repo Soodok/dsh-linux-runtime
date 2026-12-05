@@ -99,6 +99,25 @@ static size_t put_string16(uint8_t *p, const char *s) {
     return off;
 }
 
+// 带对象偏移表的回复（AIDL 返回 IBinder 时必须给 offsets，否则对端无法修正对象指针）
+static void send_br_reply_ex(int fd, const uint8_t *parcel, size_t plen,
+                             const uint32_t *offs, size_t ocount) {
+    uint8_t buf[4 + sizeof(struct binder_transaction_data) + 1024 + 64];
+    size_t off = 0;
+    uint32_t cmd = BR_REPLY;
+    memcpy(buf + off, &cmd, 4); off += 4;
+    struct binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.data_size = (binder_size_t)plen;
+    tr.data.ptr.buffer = (binder_uintptr_t)(off + sizeof(tr));
+    tr.offsets_size = (binder_size_t)(ocount * 4);
+    if (ocount) tr.data.ptr.offsets = (binder_uintptr_t)(off + sizeof(tr) + plen);
+    memcpy(buf + off, &tr, sizeof(tr)); off += sizeof(tr);
+    if (plen) { memcpy(buf + off, parcel, plen); off += plen; }
+    if (ocount) { memcpy(buf + off, offs, ocount * 4); off += ocount * 4; }
+    reply_read(fd, buf, (uint32_t)off);
+}
+
 static void send_br_reply(int fd, const uint8_t *parcel, size_t plen) {
     uint8_t buf[4 + sizeof(struct binder_transaction_data) + 512];
     if (plen > 512) plen = 512;
@@ -119,20 +138,23 @@ static size_t put_string16(uint8_t *p, const char *s);   // 定义在后部
 // 完全照内核的回复形态：BR_TRANSACTION_COMPLETE + BR_REPLY(data_size=0)。
 // 只回 BR_REPLY 时真实 libbinder 会认为 servicemanager 没应答，原地重试。
 static void send_br_pong(int fd) {
-    // 逐字节对照过真机内核：BR_SPAWN_LOOPER + BR_TRANSACTION_COMPLETE + BR_REPLY(size=0)
-    uint8_t buf[4 + 4 + 4 + sizeof(struct binder_transaction_data)];
-    uint32_t c0 = BR_SPAWN_LOOPER, c1 = BR_TRANSACTION_COMPLETE, c2 = BR_REPLY;
-    memcpy(buf, &c0, 4);
-    memcpy(buf + 4, &c1, 4);
-    memcpy(buf + 8, &c2, 4);
+    // 真机内核实测的回复序列：0x720c(SPAWN_LOOPER 的本机编号) + 0x7206(COMPLETE) + 0x80407203(REPLY)
+    // 注意：NDK 头里 BR_SPAWN_LOOPER = _IO('r',13)=0x720d，与本机内核的 0x720c 不一致，这里按实测值写死。
+    int mode = getenv("UB_PONG") ? atoi(getenv("UB_PONG")) : 2;
+    uint8_t buf[4 + 4 + 4 + 4 + sizeof(struct binder_transaction_data)];
+    size_t off = 0;
     struct binder_transaction_data tr;
     memset(&tr, 0, sizeof(tr));
-    // 指针必须有效：给 4 字节 status=0，shim 会把偏移还原成真实指针
-    tr.data_size = 4;
-    tr.data.ptr.buffer = 12 + sizeof(tr);
-    memcpy(buf + 12, &tr, sizeof(tr));
-    memset(buf + 12 + sizeof(tr), 0, 4);
-    reply_read(fd, buf, 12 + sizeof(tr) + 4);
+
+    if (mode == 4) { uint32_t c = BR_DEAD_REPLY; reply_read(fd, &c, 4); return; }
+    if (mode == 2) { uint32_t c = 0x720c; memcpy(buf + off, &c, 4); off += 4; }
+    if (mode != 0) { uint32_t c = BR_TRANSACTION_COMPLETE; memcpy(buf + off, &c, 4); off += 4; }
+    uint32_t r = BR_REPLY;
+    memcpy(buf + off, &r, 4); off += 4;
+    if (mode == 3) { tr.data_size = 4; tr.data.ptr.buffer = off + sizeof(tr); }
+    memcpy(buf + off, &tr, sizeof(tr)); off += sizeof(tr);
+    if (mode == 3) { memset(buf + off, 0, 4); off += 4; }
+    reply_read(fd, buf, (uint32_t)off);
 }
 
 static void reply_list_services(int ci) {
@@ -147,6 +169,95 @@ static void reply_list_services(int ci) {
         off += put_string16(buf + off, g_c[i].name);
     }
     send_br_reply(g_c[ci].fd, buf, off);
+}
+
+// 在 parcel 里找最后一个可打印的 String16，返回其偏移（-1 = 没找到）
+static int find_last_string16(const uint8_t *p, size_t n, char *out, size_t cap) {
+    int last = -1;
+    for (size_t i = 0; i + 4 <= n; i += 4) {
+        uint32_t len;
+        memcpy(&len, p + i, 4);
+        if (len < 1 || len > 64) continue;
+        size_t need = 4 + ((size_t)len + 1) * 2;
+        if (i + need > n) continue;
+        int ok = 1;
+        for (uint32_t k = 0; k < len; k++) {
+            unsigned ch = (unsigned)(p[i + 4 + k * 2] | (p[i + 5 + k * 2] << 8));
+            if (ch < 32 || ch > 126) { ok = 0; break; }
+        }
+        if (!ok || len + 1 > cap) continue;
+        for (uint32_t k = 0; k < len; k++) out[k] = (char)p[i + 4 + k * 2];
+        out[len] = 0;
+        last = (int)i;
+    }
+    return last;
+}
+
+static int find_object(const uint8_t *p, size_t n, uint32_t type) {
+    for (size_t i = 0; i + 16 <= n; i += 4) {
+        uint32_t t;
+        memcpy(&t, p + i, 4);
+        if (t == type) return (int)i;
+    }
+    return -1;
+}
+
+// AIDL addService：parcel 里有 [descriptor][name][flat_binder_object(BINDER)]
+static void handle_aidl_add_service(int ci, const uint8_t *p, size_t n) {
+    char name[64];
+    if (find_last_string16(p, n, name, sizeof(name)) < 0) { send_br_reply(g_c[ci].fd, NULL, 0); return; }
+    if (g_c[ci].is_service) { send_br_reply(g_c[ci].fd, NULL, 0); return; }
+
+    int off = find_object(p, n, 0x73622a85u);   // BINDER_TYPE_BINDER
+    if (off >= 0) {
+        uint64_t ptrv, cookie;
+        memcpy(&ptrv, p + off + 8, 8);
+        memcpy(&cookie, p + off + 16, 8);
+        if (getenv("UB_TRACE_B")) fprintf(stderr, "  aidl addService %s binder=%llx cookie=%llx\n",
+                                          name, (unsigned long long)ptrv, (unsigned long long)cookie);
+    }
+    g_c[ci].is_service = 1;
+    g_c[ci].handle = g_next_handle++;
+    strncpy(g_c[ci].name, name, sizeof(g_c[ci].name) - 1);
+    fprintf(stderr, "addService %s -> handle %u\n", name, g_c[ci].handle);
+
+    int32_t st = 0;
+    send_br_reply(g_c[ci].fd, (const uint8_t *)&st, 4);   // void 返回：只有 status
+}
+
+// AIDL getService：返回 [status][flat_binder_object(HANDLE)]
+static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
+    char name[64];
+    uint32_t h = 0xffffffffu;
+    if (find_last_string16(p, n, name, sizeof(name)) >= 0) {
+        for (int i = 0; i < g_n; i++)
+            if (g_c[i].is_service && strcmp(g_c[i].name, name) == 0) { h = g_c[i].handle; break; }
+        if (getenv("UB_TRACE_B")) fprintf(stderr, "  aidl getService %s -> %u\n", name, h);
+    }
+    uint8_t parcel[64];
+    size_t off = 0;
+    int32_t st = 0;
+    memcpy(parcel + off, &st, 4); off += 4;
+    uint32_t ocount = 0;
+    uint32_t offs[4];
+    if (h != 0xffffffffu) {
+        uint32_t obj_off = (uint32_t)off;
+        uint32_t type = 0x73682a85u;   // BINDER_TYPE_HANDLE
+        uint32_t flags = 0;
+        uint32_t hv = h;
+        uint32_t pad = 0;
+        uint64_t cookie = 0;
+        memcpy(parcel + off, &type, 4); off += 4;
+        memcpy(parcel + off, &flags, 4); off += 4;
+        memcpy(parcel + off, &hv, 4); off += 4;
+        memcpy(parcel + off, &pad, 4); off += 4;
+        memcpy(parcel + off, &cookie, 8); off += 8;
+        offs[ocount++] = obj_off;
+    } else {
+        memset(parcel + off, 0, 16); off += 16;   // null binder object
+        offs[ocount++] = 4;
+    }
+    send_br_reply_ex(g_c[ci].fd, parcel, off, offs, ocount);
 }
 
 static void handle_add_service(int ci, const uint8_t *parcel, size_t plen, uint32_t read_cap) {
@@ -194,7 +305,11 @@ static void handle_get_service(int ci, const uint8_t *parcel, size_t plen) {
 
 // 处理一条 write buffer；返回 1 表示已回复读请求，0 表示要挂起等对端
 static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_cap) {
-    if (getenv("UB_TRACE_B")) fprintf(stderr, "conn %d cmds wsize=%zu\n", ci, wsize);
+    if (getenv("UB_TRACE_B")) {
+        fprintf(stderr, "conn %d cmds wsize=%zu first=", ci, wsize);
+        for (size_t i = 0; i < wsize && i < 12; i++) fprintf(stderr, "%02x", wbuf[i]);
+        fprintf(stderr, "\n");
+    }
     size_t off = 0;
     while (off + 4 <= wsize) {
         uint32_t cmd;
@@ -225,8 +340,10 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                     send_br_reply(g_c[ci].fd, buf, n);
                     return 1;
                 }
+                if (tr.code == 5) { handle_aidl_add_service(ci, parcel, plen); return 1; }
+                if (tr.code == 4) { handle_aidl_get_service(ci, parcel, plen); return 1; }
                 if (tr.code == 3) { handle_add_service(ci, parcel, plen, read_cap); return 1; }
-                if (tr.code == 1 || tr.code == 2 || tr.code == 4)
+                if (tr.code == 1 || tr.code == 2)
                 { handle_get_service(ci, parcel, plen); return 1; }
                 if (getenv("UB_DUMP_STRUCT")) {
                     dump_hex("UNKNOWN-CMD-PARCEL", parcel, plen < 128 ? plen : 128);

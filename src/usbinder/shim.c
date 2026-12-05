@@ -185,15 +185,38 @@ static void fixup_read_buf(uint8_t *buf, size_t len) {
     struct binder_transaction_data tr;
     memcpy(&tr, buf + 4, sizeof(tr));
     uintptr_t p = (uintptr_t)tr.data.ptr.buffer;
+    int changed = 0;
     if (tr.data_size && p + tr.data_size <= len) {
         tr.data.ptr.buffer = (binder_uintptr_t)(buf + p);
-        memcpy(buf + 4, &tr, sizeof(tr));
+        changed = 1;
     }
+    // 对象偏移表（offsets）同理：AIDL 返回 IBinder 时必须有它
+    uintptr_t q = (uintptr_t)tr.data.ptr.offsets;
+    if (tr.offsets_size && q + tr.offsets_size <= len) {
+        tr.data.ptr.offsets = (binder_uintptr_t)(buf + q);
+        changed = 1;
+    }
+    if (changed) memcpy(buf + 4, &tr, sizeof(tr));
 }
 
 static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
+    if (getenv("UB_TRACE")) {
+        char b[80]; int n = 0;
+        b[n++] = 'C'; b[n++] = 'A'; b[n++] = 'P'; b[n++] = 'A'; b[n++] = ' ';
+        unsigned long cap = (unsigned long)bwr->read_size, wl = (unsigned long)bwr->write_size;
+        char tmp[24]; int t = 0;
+        if (cap == 0) tmp[t++] = '0'; while (cap) { tmp[t++] = (char)('0' + cap % 10); cap /= 10; }
+        while (t) b[n++] = tmp[--t];
+        b[n++] = ' '; t = 0; b[n++] = 'w';
+        if (wl == 0) tmp[t++] = '0'; while (wl) { tmp[t++] = (char)('0' + wl % 10); wl /= 10; }
+        while (t) b[n++] = tmp[--t];
+        b[n] = 0;
+        shim_trace("", b);
+    }
+
     const void *wb = (const void *)bwr->write_buffer;
     size_t wlen = bwr->write_size;
+    size_t wlen_orig = bwr->write_size;
     if (wlen && rewrite_write_buf(wb, wlen, g_rw_buf, sizeof(g_rw_buf), &wlen) == 0) wb = g_rw_buf;
 
     struct ub_hdr h = { UB_MAGIC, 1, (uint32_t)wlen, (uint32_t)bwr->read_size };
@@ -202,11 +225,38 @@ static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
     struct ub_hdr oh;
     if (ub_read_all(fd, &oh, sizeof(oh)) < 0 || oh.magic != UB_MAGIC) return -1;
     if (oh.type != 2) return -1;
+    bwr->write_consumed = wlen_orig;
     if (oh.read_size) {
-        if (ub_read_all(fd, (void *)bwr->read_buffer, oh.read_size) < 0) return -1;
+        // 单程（read_size=0）请求根本没有读缓冲区；多出来的回复必须丢弃，
+        // 否则会写穿客户端的 NULL/短缓冲（实测把 AIBinder 打崩成 -129）。
+        if (bwr->read_size >= oh.read_size && bwr->read_buffer) {
+            if (ub_read_all(fd, (void *)bwr->read_buffer, oh.read_size) < 0) return -1;
+            fixup_read_buf((uint8_t *)bwr->read_buffer, oh.read_size);
+            bwr->read_consumed = oh.read_size;
+            if (getenv("UB_TRACE")) {
+                char hex[120]; size_t hn = 0;
+                const uint8_t *rb = (const uint8_t *)bwr->read_buffer;
+                size_t m = oh.read_size < 32 ? oh.read_size : 32;
+                for (size_t i = 0; i < m && hn < 100; i++) {
+                    static const char *hx = "0123456789abcdef";
+                    hex[hn++] = hx[rb[i] >> 4]; hex[hn++] = hx[rb[i] & 15]; hex[hn++] = ' ';
+                }
+                hex[hn] = 0;
+                shim_trace("RX ", hex);
+            }
+        } else {
+            uint8_t discard[1024];
+            size_t left = oh.read_size;
+            while (left) {
+                size_t chunk = left < sizeof(discard) ? left : sizeof(discard);
+                if (ub_read_all(fd, discard, chunk) < 0) return -1;
+                left -= chunk;
+            }
+            bwr->read_consumed = 0;
+        }
+    } else {
+        bwr->read_consumed = 0;
     }
-    if (oh.read_size) fixup_read_buf((uint8_t *)bwr->read_buffer, oh.read_size);
-    bwr->read_consumed = oh.read_size;
     if (getenv("UB_TRACE")) {
         char b[64]; int n = 0;
         b[n++] = 'R'; b[n++] = 'T'; b[n++] = ' ';
@@ -262,7 +312,7 @@ int ioctl(int fd, int req, ...) {
         return (int)syscall(SYS_ioctl, fd, req, arg);
     }
 
-    switch ((unsigned)(unsigned int)req) {
+    switch ((unsigned)req) {
     case BINDER_VERSION: {
         struct binder_version *v = (struct binder_version *)arg;
         if (v) v->protocol_version = 8;
@@ -272,8 +322,21 @@ int ioctl(int fd, int req, ...) {
     case BINDER_SET_CONTEXT_MGR_EXT:
     case BINDER_SET_MAX_THREADS:
         return 0;
-    case BINDER_WRITE_READ:
-        return binder_roundtrip(fd, (struct binder_write_read *)arg);
+    case BINDER_WRITE_READ: {
+        int rc = binder_roundtrip(fd, (struct binder_write_read *)arg);
+        if (getenv("UB_TRACE")) {
+            char b[40]; int n = 0;
+            b[n++] = 'r'; b[n++] = 'c'; b[n++] = '=';
+            if (rc < 0) b[n++] = '-';
+            char tmp[12]; int t = 0; int val = rc < 0 ? -rc : rc;
+            if (!val) tmp[t++] = '0';
+            while (val) { tmp[t++] = (char)('0' + val % 10); val /= 10; }
+            while (t) b[n++] = tmp[--t];
+            b[n] = 0;
+            shim_trace("", b);
+        }
+        return rc;
+    }
     default:
         return -1;
     }

@@ -235,6 +235,24 @@ static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
             if (g_c[i].is_service && strcmp(g_c[i].name, name) == 0) { h = g_c[i].handle; break; }
         if (getenv("UB_TRACE_B")) fprintf(stderr, "  aidl getService %s -> %u\n", name, h);
     }
+    if (getenv("UB_AIDL_MIMIC") && h != 0xffffffffu) {
+        // 逐字照抄真机 servicemanager 的 52 字节回复（只把 handle 换掉），用于验证布局假设
+        uint8_t m[52]; memset(m, 0, sizeof(m));
+        ((int32_t *)m)[0] = 0;
+        ((int32_t *)m)[1] = 1;
+        ((int32_t *)m)[2] = 0;
+        ((int32_t *)m)[3] = 1;
+        ((int32_t *)m)[4] = 0x24;
+        ((uint32_t *)m)[5] = 0x73682a85u;
+        ((uint32_t *)m)[6] = 0;
+        ((uint32_t *)m)[7] = h;
+        ((int32_t *)m)[10] = 0;
+        ((int32_t *)m)[11] = 0x0c;
+        ((int32_t *)m)[12] = 0;
+        uint32_t mo[2] = { 20, 44 };
+        send_br_reply_ex(g_c[ci].fd, m, sizeof(m), mo, 2);
+        return;
+    }
     uint8_t parcel[64];
     size_t off = 0;
     int32_t st = 0;

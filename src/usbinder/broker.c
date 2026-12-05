@@ -235,7 +235,7 @@ static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
             if (g_c[i].is_service && strcmp(g_c[i].name, name) == 0) { h = g_c[i].handle; break; }
         if (getenv("UB_TRACE_B")) fprintf(stderr, "  aidl getService %s -> %u\n", name, h);
     }
-    if (getenv("UB_AIDL_MIMIC") && h != 0xffffffffu) {
+    if (h != 0xffffffffu) {   // 默认走真机同款 52 字节布局（env 开关已不需要）
         // 逐字照抄真机 servicemanager 的 52 字节回复（只把 handle 换掉），用于验证布局假设
         uint8_t m[52]; memset(m, 0, sizeof(m));
         ((int32_t *)m)[0] = 0;

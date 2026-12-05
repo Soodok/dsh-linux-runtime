@@ -289,6 +289,26 @@ int ioctl(int fd, int req, ...) {
             hex[hn] = 0;
             shim_trace("WR ", hex);
         }
+        // 请求方向的 parcel 也 dump 出来（真机请求模板）
+        if (b->write_size >= 4 + sizeof(struct binder_transaction_data)) {
+            const uint8_t *wb = (const uint8_t *)b->write_buffer;
+            uint32_t c0; memcpy(&c0, wb, 4);
+            if (c0 == BC_TRANSACTION) {
+                struct binder_transaction_data t3;
+                memcpy(&t3, wb + 4, sizeof(t3));
+                if (t3.data_size && t3.data.ptr.buffer) {
+                    const uint8_t *pp = (const uint8_t *)(uintptr_t)t3.data.ptr.buffer;
+                    char h4[400]; size_t k4 = 0;
+                    size_t m4 = t3.data_size < 96 ? (size_t)t3.data_size : 96;
+                    for (size_t k = 0; k < m4 && k4 < 380; k++) {
+                        static const char *hx = "0123456789abcdef";
+                        h4[k4++] = hx[pp[k] >> 4]; h4[k4++] = hx[pp[k] & 15]; h4[k4++] = ' ';
+                    }
+                    h4[k4] = 0;
+                    shim_trace("REQPARCEL ", h4);
+                }
+            }
+        }
         int rc = (int)syscall(SYS_ioctl, fd, req, arg);
         if (b->read_consumed) {
             uint8_t *rb = (uint8_t *)b->read_buffer;
@@ -317,6 +337,21 @@ int ioctl(int fd, int req, ...) {
                     }
                     h3[k3] = 0;
                     shim_trace("PARCEL_REAL ", h3);
+                    if (t2.offsets_size) {
+                        const uint32_t *oo = (const uint32_t *)(uintptr_t)t2.data.ptr.offsets;
+                        char h5[200]; size_t k5 = 0;
+                        size_t cnt = t2.offsets_size / 4;
+                        if (cnt > 8) cnt = 8;
+                        for (size_t k = 0; k < cnt; k++) {
+                            char tmp[16]; int t5 = 0; uint32_t v = oo[k];
+                            if (!v) tmp[t5++] = '0';
+                            while (v) { tmp[t5++] = (char)('0' + v % 10); v /= 10; }
+                            while (t5) h5[k5++] = tmp[--t5];
+                            h5[k5++] = ' ';
+                        }
+                        h5[k5] = 0;
+                        shim_trace("OFFSETS_REAL ", h5);
+                    }
                 }
                 break;
             }

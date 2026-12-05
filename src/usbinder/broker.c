@@ -249,7 +249,7 @@ static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
         ((int32_t *)m)[10] = 0;
         ((int32_t *)m)[11] = 0x0c;
         ((int32_t *)m)[12] = 0;
-        uint32_t mo[2] = { 20, 44 };
+        uint32_t mo[2] = { 20, 0 };   // 真机实测 [20, 0]（单偏移会被读成 null，必须两个）
         send_br_reply_ex(g_c[ci].fd, m, sizeof(m), mo, 2);
         return;
     }

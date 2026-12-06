@@ -42,6 +42,17 @@ check "getprop demo.prop" "usbinder-ok" "$out"
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libprop_shim.so /system/bin/getprop 2>&1 | head -2)
 check "getprop list" "demo.prop" "$out"
 
+# 5) AIDL 注册（code 5）+ AIDL 事务闭环
+cleanup
+setsid ./broker </dev/null >/dev/null 2>&1 &
+sleep 1
+setsid env LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so ./server_aidl demo.aidl </dev/null >/dev/null 2>&1 &
+sleep 2
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 /system/bin/service check demo.aidl 2>&1)
+check "service check (aidl reg)" "Service demo.aidl: found" "$out"
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 ./client_aidl demo.aidl hi 2>&1)
+check "aidl server txn" "reply=aidl-server:hi" "$out"
+
 cleanup
 [ "$fail" = 0 ] && echo "ALL PASS" || echo "SOME FAILED"
 exit $fail

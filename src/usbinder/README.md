@@ -87,6 +87,12 @@ got transaction code=1 len=13
 | NDK 客户端事务 | ❌ `AIBinder_transact` = -22 | 真实 binder 上同样复现 ⇒ 客户端用法问题 |
 | 完整 guest（init/zygote/system_server） | ❌ 未开始 | 需系统级 syscall 服务器 |
 
+## 已知偶发（2026-12-06）
+
+- shim 路径的 `cmd` 在**冷启动后第一次**约 1/10 概率 rc=124 且空输出；追踪器路径（`syscall_server cmd`）反而稳定。
+  回归对这项做一次可见重试（打印 `(cmd retried once)`），两次都失败仍判 FAIL。
+- 结论边界：`dumpsys`、`service list/check/call`、`getprop` 均无此现象。
+
 ## 一条命令验收（设备上）
 
 ```

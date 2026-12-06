@@ -58,6 +58,12 @@ check "aidl server txn" "reply=aidl-server:hi" "$out"
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 8 /system/bin/service call demo.aidl 2 s16 android.os.IServiceManager s16 hi 2>&1)
 check "service call (structured reply)" "00000026 00690061 006c0064" "$out"
 
+# 5b) cmd shellCommand：cmd 把 out fd 和 ResultReceiver（它本地的 binder，经 broker 反向投递）交给我们的服务；
+#     服务写 out、回调 send()，cmd 必须收到结果并以 0 退出。负对照：shim 被去掉时输出为空且 rc≠0。
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 10 /system/bin/cmd demo.aidl hello world 2>&1; echo "cmd-rc=$?")
+check "cmd shell out (fd passthrough)" "shell-ok svc=demo.aidl args=hello world" "$out"
+check "cmd exits 0 after reverse callback" "cmd-rc=0" "$out"
+
 # 6) DUMP_TRANSACTION：真实 dumpsys 把自己的输出 fd 随事务交给我们的服务（SCM_RIGHTS），
 #    服务写入后 dumpsys 打印出来。注册名必须是 activity 才会被 dumpsys 选中。
 cleanup

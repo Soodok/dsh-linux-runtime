@@ -14,16 +14,19 @@
 #include <signal.h>
 #include <sys/socket.h>
 
-#define MAXCONN 16
+#define MAXCONN 64   // 每个线程一条连接（见 shim.c 的 conn_for_thread），连接数随线程数增长
 #define MAXSVC  32
 #define MAXQ    8
 
 struct conn {
     int fd;
+    int id;                        // 稳定的连接编号（g_c 会被 drop_conn 挪动，节点用 id 找 owner）
+    int pid;                       // SO_PEERCRED 得到的对端进程号：同一进程的线程连接共享它
     int is_service;
     uint32_t handle;
     char name[64];
-    int waiting_read;              // 这个连接在等读（纯读请求）
+    int waiting_read;              // 这个连接在阻塞读（等回复，或纯读）
+    int pure_read;                 // 其中是「纯读」（空闲的 looper 线程），才是反向回调的合适投递目标
     uint32_t read_cap;
     uint8_t *out[MAXQ];            // 待投递的帧（BR_TRANSACTION）
     size_t out_len[MAXQ];
@@ -87,6 +90,79 @@ static void deliver_queued(int ci) {
 static int find_by_handle(uint32_t h) {
     for (int i = 0; i < g_n; i++) if (g_c[i].is_service && g_c[i].handle == h) return i;
     return -1;
+}
+
+// ---- 客户端自有的 binder 节点（反向调用，如 cmd 的 ResultReceiver 回调）----
+// 客户端把本地 BBinder（ptr/cookie）放进请求时，broker 给它分一个句柄，
+// 转发给服务的 parcel 里把对象改成 BINDER_TYPE_HANDLE；服务再对这个句柄做事务时，
+// broker 把它投递给**同进程**的一个读线程，目标改写为节点的 ptr/cookie。
+#define MAXNODE 64
+struct node { uint32_t handle; int owner_id; int owner_pid; uint64_t ptr, cookie; int used; };
+static struct node g_node[MAXNODE];
+static int g_node_n;
+static int g_next_id = 1;
+
+static int find_node(uint32_t h) {
+    for (int i = 0; i < g_node_n; i++) if (g_node[i].used && g_node[i].handle == h) return i;
+    return -1;
+}
+
+// 同一连接的同一 ptr 复用句柄；返回 0 表示节点表满
+static uint32_t node_for(int owner_id, int pid, uint64_t ptr, uint64_t cookie) {
+    for (int i = 0; i < g_node_n; i++)
+        if (g_node[i].used && g_node[i].owner_id == owner_id && g_node[i].ptr == ptr) return g_node[i].handle;
+    if (g_node_n >= MAXNODE) return 0;
+    struct node *n = &g_node[g_node_n++];
+    n->used = 1;
+    n->handle = g_next_handle++;
+    n->owner_id = owner_id;
+    n->owner_pid = pid;
+    n->ptr = ptr;
+    n->cookie = cookie;
+    return n->handle;
+}
+
+// 把转发帧里 BINDER/WEAK_BINDER 对象（客户端本地对象）改成节点句柄（HANDLE 对象）
+static void rewrite_binder_objs(uint8_t *frame, size_t flen, int owner_id, int pid) {
+    struct binder_transaction_data t;
+    memcpy(&t, frame + 4, sizeof(t));
+    size_t osz = (size_t)t.offsets_size, ooff = (size_t)t.data.ptr.offsets;
+    size_t dsz = (size_t)t.data_size, dbuf = (size_t)t.data.ptr.buffer;
+    if (!osz || ooff + osz > flen) return;
+    for (size_t j = 0; j + 8 <= osz; j += 8) {
+        uint64_t o;
+        memcpy(&o, frame + ooff + j, 8);
+        if (o > dsz || dsz - o < 24) continue;
+        uint8_t *obj = frame + dbuf + o;
+        uint32_t type;
+        memcpy(&type, obj, 4);
+        if (type != BINDER_TYPE_BINDER && type != BINDER_TYPE_WEAK_BINDER) continue;
+        uint64_t ptr, cookie;
+        memcpy(&ptr, obj + 8, 8);
+        memcpy(&cookie, obj + 16, 8);
+        if (!ptr) continue;                       // 空 binder 原样保留
+        uint32_t h = node_for(owner_id, pid, ptr, cookie);
+        if (!h) continue;
+        uint32_t nt = BINDER_TYPE_HANDLE, z = 0;
+        memcpy(obj, &nt, 4);
+        memcpy(obj + 8, &h, 4);
+        memcpy(obj + 12, &z, 4);
+        memset(obj + 16, 0, 8);
+        if (getenv("UB_TRACE_B")) fprintf(stderr, "  node %u <- conn %d ptr=%llx\n", h, owner_id, (unsigned long long)ptr);
+    }
+}
+
+// 投递给同进程的读线程（优先正在阻塞读的连接）；找不到则回落到 owner 自己（-1 = 没有）
+// 优先：同进程、正在纯读的线程（空闲 looper）；其次：同进程任何阻塞读的连接；最后回落到 owner 自己。
+static int pick_reader(int owner_id, int pid) {
+    int own = -1, any = -1;
+    for (int i = 0; i < g_n; i++) {
+        if (g_c[i].id == owner_id) own = i;
+        if (g_c[i].pid != pid || !g_c[i].waiting_read) continue;
+        if (g_c[i].pure_read) return i;
+        if (any < 0) any = i;
+    }
+    return any >= 0 ? any : own;
 }
 
 static uint32_t get_name_from_parcel(const uint8_t *p, size_t n, char *out, size_t cap) {
@@ -426,38 +502,68 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             }
 
             int si = find_by_handle((uint32_t)tr.target.handle);
-            if (si < 0) { reply_read(g_c[ci].fd, NULL, 0); return 1; }
+            int ni = si < 0 ? find_node((uint32_t)tr.target.handle) : -1;
+            if (si < 0 && ni < 0) { reply_read(g_c[ci].fd, NULL, 0); return 1; }
 
             // INTERFACE_TRANSACTION 由 broker 直接答（服务端没实现 AIDL descriptor 查询时
             // libbinder 的 prepareTransaction 会拿不到描述符，返回 -ENOSYS）
-            if (tr.code == B_INTERFACE) {
+            if (si >= 0 && tr.code == B_INTERFACE) {
                 uint8_t ibuf[128];
                 size_t n = put_string16(ibuf, g_c[si].name);
                 send_br_reply(g_c[ci].fd, ibuf, n);
                 return 1;
             }
 
-            // 本事务携带的 fd 随帧一起排队，投递给服务时再 SCM_RIGHTS 发出去
+            int oneway = (tr.flags & TF_ONE_WAY) != 0;
+            // 本事务携带的 fd 随帧一起排队，投递时再 SCM_RIGHTS 发出去
             int tfds[UB_MAXFD];
             int tnfd = 0;
             take_req_fds(tfds, &tnfd);
             size_t flen = 0;
-            uint8_t *frame = build_txn(BR_TRANSACTION, &tr, parcel, plen, offp, osz, &flen);
-            if (!frame) { ub_close_fds(tfds, tnfd); reply_read(g_c[ci].fd, NULL, 0); return 1; }
-            if (g_c[si].out_n < MAXQ) {
-                int n = g_c[si].out_n;
-                g_c[si].out[n] = frame;
-                g_c[si].out_len[n] = flen;
-                memcpy(g_c[si].out_fds[n], tfds, sizeof(int) * (size_t)tnfd);
-                g_c[si].out_nfd[n] = tnfd;
-                g_c[si].out_n++;
-                g_c[si].client_of = ci;
+            uint8_t *frame;
+            int dest;
+            if (si >= 0) {
+                // 发给服务：客户端的本地 binder 对象改成节点句柄（服务之后可以回调）
+                frame = build_txn(BR_TRANSACTION, &tr, parcel, plen, offp, osz, &flen);
+                if (frame) rewrite_binder_objs(frame, flen, g_c[ci].id, g_c[ci].pid);
+                dest = si;
             } else {
-                ub_close_fds(tfds, tnfd);
-                free(frame);
+                // 发给客户端自己的 binder（反向回调）：目标改成节点的 ptr/cookie，投给同进程的读线程
+                struct binder_transaction_data tr2 = tr;
+                tr2.target.ptr = g_node[ni].ptr;
+                tr2.cookie = g_node[ni].cookie;
+                frame = build_txn(BR_TRANSACTION, &tr2, parcel, plen, offp, osz, &flen);
+                dest = pick_reader(g_node[ni].owner_id, g_node[ni].owner_pid);
             }
-            if (getenv("UB_TRACE_B")) fprintf(stderr, "  fwd txn conn %d -> svc %d (handle %u)\n", ci, si, tr.target.handle);
-            // 先挂起客户端，等服务的 BC_REPLY
+            if (!frame || dest < 0 || g_c[dest].out_n >= MAXQ) {
+                free(frame);
+                ub_close_fds(tfds, tnfd);
+                if (oneway) { uint32_t c = BR_TRANSACTION_COMPLETE; reply_read(g_c[ci].fd, &c, 4); return 1; }
+                reply_read(g_c[ci].fd, NULL, 0);
+                return 1;
+            }
+            int n = g_c[dest].out_n;
+            g_c[dest].out[n] = frame;
+            g_c[dest].out_len[n] = flen;
+            memcpy(g_c[dest].out_fds[n], tfds, sizeof(int) * (size_t)tnfd);
+            g_c[dest].out_nfd[n] = tnfd;
+            g_c[dest].out_n++;
+            if (!oneway) g_c[dest].client_of = ci;
+            // 目标正阻塞在纯读上：立即投递，不等下一次 poll 超时
+            if (g_c[dest].waiting_read && g_c[dest].pure_read) {
+                deliver_queued(dest);
+                g_c[dest].waiting_read = 0;
+                g_c[dest].pure_read = 0;
+            }
+            if (getenv("UB_TRACE_B")) fprintf(stderr, "  fwd txn conn %d -> %s (handle %u) oneway=%d\n",
+                                              ci, si >= 0 ? "svc" : "node", tr.target.handle, oneway);
+            if (oneway) {
+                // one-way：不等回复，直接给发送方 BR_TRANSACTION_COMPLETE
+                uint32_t c = BR_TRANSACTION_COMPLETE;
+                reply_read(g_c[ci].fd, &c, 4);
+                return 1;
+            }
+            // 先挂起客户端，等对方的 BC_REPLY
             g_c[ci].waiting_read = 1;
             g_c[ci].read_cap = read_cap;
             return 0;
@@ -495,6 +601,7 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                 }
                 ub_close_fds(rfds, rnfd);
                 g_c[ci_client].waiting_read = 0;
+                g_c[ci_client].pure_read = 0;
             }
             g_c[ci].client_of = -1;
             reply_read(g_c[ci].fd, NULL, 0);
@@ -548,6 +655,7 @@ static void serve_conn_inner(int ci) {
             reply_read(g_c[ci].fd, NULL, 0);
         } else {
             g_c[ci].waiting_read = 1;
+            g_c[ci].pure_read = 1;
             g_c[ci].read_cap = h.read_size;
         }
     } else {
@@ -614,6 +722,7 @@ int main(void) {
                 if (g_c[i].waiting_read && g_c[i].out_n > 0) {
                     deliver_queued(i);
                     g_c[i].waiting_read = 0;
+                    g_c[i].pure_read = 0;
                 }
             }
             continue;
@@ -626,6 +735,11 @@ int main(void) {
                 g_c[g_n].fd = c;
                 g_c[g_n].handle = 0;
                 g_c[g_n].client_of = -1;
+                // 对端进程号：同一进程的线程连接共享 pid，用来把节点路由到同进程的读线程
+                struct ucred uc;
+                socklen_t ul = sizeof(uc);
+                g_c[g_n].pid = getsockopt(c, SOL_SOCKET, SO_PEERCRED, &uc, &ul) == 0 ? (int)uc.pid : -1;
+                g_c[g_n].id = g_next_id++;
                 g_n++;
             } else if (c >= 0) {
                 close(c);

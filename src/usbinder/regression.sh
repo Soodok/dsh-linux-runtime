@@ -11,7 +11,20 @@ check() {  # $1=名字 $2=期望子串 $3=实际输出
     esac
 }
 
-cleanup() { pkill -x broker; pkill -x server; pkill -x server_aidl; rm -f /data/local/tmp/usbinder.sock; }
+cleanup() {
+    pkill -x broker; pkill -x server; pkill -x server_aidl; pkill -x ndk_server
+    pkill -x syscall_server; pkill -x cmd
+    # 必须等进程真的退出再返回：pkill 只是发信号，旧 broker 还活着时下一段会连到它
+    # （旧 broker 的服务端已被杀 → 新客户端挂死，这是回归里 cmd 偶发超时的根因之一）
+    i=0
+    while pgrep -x broker >/dev/null 2>&1 || pgrep -x server >/dev/null 2>&1 || \
+          pgrep -x server_aidl >/dev/null 2>&1 || pgrep -x ndk_server >/dev/null 2>&1; do
+        sleep 0.1; i=$((i+1))
+        [ $i -ge 50 ] && break
+    done
+    rm -f /data/local/tmp/usbinder.sock
+    sleep 0.2
+}
 
 # 1) 自有两进程调用
 cleanup
@@ -70,9 +83,27 @@ check "no tracer: service check misses demo.aidl" "Service demo.aidl: not found"
 
 # 5b) cmd shellCommand：cmd 把 out fd 和 ResultReceiver（它本地的 binder，经 broker 反向投递）交给我们的服务；
 #     服务写 out、回调 send()，cmd 必须收到结果并以 0 退出。负对照：shim 被去掉时输出为空且 rc≠0。
+#     注意：这一段必须用**全新**的 broker/server，否则前一段（ptrace 追踪）留下的连接会让 cmd 超时。
+cleanup
+setsid ./broker </dev/null >/dev/null 2>&1 &
+sleep 1
+setsid env LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so ./server_aidl demo.aidl </dev/null >/dev/null 2>&1 &
+sleep 2
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 10 /system/bin/cmd demo.aidl hello world 2>&1; echo "cmd-rc=$?")
 check "cmd shell out (fd passthrough)" "shell-ok svc=demo.aidl args=hello world" "$out"
 check "cmd exits 0 after reverse callback" "cmd-rc=0" "$out"
+
+# 5d) ndk_server 长驻：用 NDK libbinder_ndk 写的 AIDL 服务端在 joinThreadPool 修复后必须存活并可被发现。
+#     之前它在 addService 成功后立刻 abort（BAD COMMAND 0），回归必须能测到这一点。
+cleanup
+setsid ./broker </dev/null >/dev/null 2>&1 &
+sleep 1
+setsid env LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so ./ndk_server </dev/null >/dev/null 2>&1 &
+sleep 3
+alive=$(pgrep -x ndk_server | head -1)
+check "ndk_server alive after 3s" "ndk_server" "$( [ -n "$alive" ] && echo ndk_server || echo dead )"
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 /system/bin/service check demo.ndk 2>&1)
+check "ndk_server registered (joinThreadPool)" "Service demo.ndk: found" "$out"
 
 # 6) DUMP_TRANSACTION：真实 dumpsys 把自己的输出 fd 随事务交给我们的服务（SCM_RIGHTS），
 #    服务写入后 dumpsys 打印出来。注册名必须是 activity 才会被 dumpsys 选中。

@@ -87,6 +87,55 @@ static void deliver_queued(int ci) {
     c->out_n--;
 }
 
+// 反向回调如果找不到「此刻正在纯读」的目标线程，不能回落到发送方自己的连接
+// （那会把 BR_TRANSACTION 当成它 transact 的回复，回调丢失 → cmd 挂死）。
+// 这里按 pid 挂起，等该进程下一个纯读线程出现时再投递。
+#define MAXPEND 16
+struct pend_t {
+    int used;
+    int pid;
+    int sender_ci;                 // 服务侧连接（回复要回到它）
+    uint8_t *frame;
+    size_t len;
+    int fds[UB_MAXFD];
+    int nfd;
+};
+static struct pend_t g_pend[MAXPEND];
+
+static int pend_push(int pid, int sender_ci, uint8_t *frame, size_t len, int *fds, int nfd) {
+    for (int i = 0; i < MAXPEND; i++) {
+        if (g_pend[i].used) continue;
+        g_pend[i].used = 1;
+        g_pend[i].pid = pid;
+        g_pend[i].sender_ci = sender_ci;
+        g_pend[i].frame = frame;
+        g_pend[i].len = len;
+        g_pend[i].nfd = nfd;
+        if (nfd) memcpy(g_pend[i].fds, fds, sizeof(int) * (size_t)nfd);
+        return 0;
+    }
+    return -1;
+}
+
+static int g_pend_has_pid(int pid) {
+    for (int i = 0; i < MAXPEND; i++) if (g_pend[i].used && g_pend[i].pid == pid) return 1;
+    return 0;
+}
+
+static int pend_deliver_for(int ci) {
+    for (int i = 0; i < MAXPEND; i++) {
+        if (!g_pend[i].used || g_pend[i].pid != g_c[ci].pid) continue;
+        reply_read_fds(g_c[ci].fd, g_pend[i].frame, (uint32_t)g_pend[i].len,
+                       g_pend[i].fds, g_pend[i].nfd);
+        ub_close_fds(g_pend[i].fds, g_pend[i].nfd);
+        free(g_pend[i].frame);
+        g_c[ci].client_of = g_pend[i].sender_ci;
+        g_pend[i].used = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static int find_by_handle(uint32_t h) {
     for (int i = 0; i < g_n; i++) if (g_c[i].is_service && g_c[i].handle == h) return i;
     return -1;
@@ -154,7 +203,9 @@ static void rewrite_binder_objs(uint8_t *frame, size_t flen, int owner_id, int p
 
 // 投递给同进程的读线程（优先正在阻塞读的连接）；找不到则回落到 owner 自己（-1 = 没有）
 // 优先：同进程、正在纯读的线程（空闲 looper）；其次：同进程任何阻塞读的连接；最后回落到 owner 自己。
-static int pick_reader(int owner_id, int pid) {
+// pure_only=1 时只接受「正在纯读的空闲 looper 线程」：
+// 反向回调投给一个正在等 reply 的线程会被它当成 BR_REPLY 处理掉（实测 cmd 挂死）。
+static int pick_reader(int owner_id, int pid, int allow_own, int pure_only) {
     int own = -1, any = -1;
     for (int i = 0; i < g_n; i++) {
         if (g_c[i].id == owner_id) own = i;
@@ -162,7 +213,9 @@ static int pick_reader(int owner_id, int pid) {
         if (g_c[i].pure_read) return i;
         if (any < 0) any = i;
     }
-    return any >= 0 ? any : own;
+    if (any >= 0 && !pure_only) return any;
+    if (pure_only) return -1;
+    return allow_own ? own : -1;
 }
 
 static uint32_t get_name_from_parcel(const uint8_t *p, size_t n, char *out, size_t cap) {
@@ -533,9 +586,27 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                 tr2.target.ptr = g_node[ni].ptr;
                 tr2.cookie = g_node[ni].cookie;
                 frame = build_txn(BR_TRANSACTION, &tr2, parcel, plen, offp, osz, &flen);
-                dest = pick_reader(g_node[ni].owner_id, g_node[ni].owner_pid);
+                dest = pick_reader(g_node[ni].owner_id, g_node[ni].owner_pid, 0, 1);
+                if (dest < 0) {
+                    // 目标进程还没有纯读线程：按 pid 挂起，等它下一次纯读再投
+                    if (pend_push(g_node[ni].owner_pid, ci, frame, flen, tfds, tnfd) < 0) {
+                        free(frame);
+                        ub_close_fds(tfds, tnfd);
+                    }
+                    frame = NULL;
+                    if (oneway) { uint32_t c = BR_TRANSACTION_COMPLETE; reply_read(g_c[ci].fd, &c, 4); return 1; }
+                    g_c[ci].waiting_read = 1;
+                    g_c[ci].read_cap = read_cap;
+                    if (getenv("UB_TRACE_B")) fprintf(stderr, "  pend txn ci=%d pid=%d (no reader yet)\n", ci, g_node[ni].owner_pid);
+                    return 0;
+                }
             }
             if (!frame || dest < 0 || g_c[dest].out_n >= MAXQ) {
+                if (getenv("UB_TRACE_B")) {
+                    if (!frame) fprintf(stderr, "  drop reverse txn: build_txn failed\n");
+                    else if (dest < 0) fprintf(stderr, "  drop reverse txn: no dest\n");
+                    else fprintf(stderr, "  drop reverse txn: queue full dest=%d out_n=%d\n", dest, g_c[dest].out_n);
+                }
                 free(frame);
                 ub_close_fds(tfds, tnfd);
                 if (oneway) { uint32_t c = BR_TRANSACTION_COMPLETE; reply_read(g_c[ci].fd, &c, 4); return 1; }
@@ -648,8 +719,10 @@ static void serve_conn_inner(int ci) {
     }
 
     if (!wbuf || h.write_size == 0) {
-        // 纯读：有排队就回，没有就挂着
-        if (g_c[ci].out_n > 0) {
+        // 纯读：先投递按 pid 挂起的反向回调，再看本连接的排队
+        if (pend_deliver_for(ci)) {
+            /* 已投递 */
+        } else if (g_c[ci].out_n > 0) {
             deliver_queued(ci);
         } else if (getenv("UB_NONBLOCK")) {
             reply_read(g_c[ci].fd, NULL, 0);
@@ -719,10 +792,17 @@ int main(void) {
         if (r <= 0) {
             // 超时：把排队帧发给正在等的连接
             for (int i = 0; i < g_n; i++) {
-                if (g_c[i].waiting_read && g_c[i].out_n > 0) {
+                if (!g_c[i].waiting_read) continue;
+                // 注意：只有挂起队列时不能走 deliver_queued（out_n==0，out[0] 为空 → 会给客户端发空读）
+                if (g_c[i].out_n > 0) {
                     deliver_queued(i);
                     g_c[i].waiting_read = 0;
                     g_c[i].pure_read = 0;
+                } else if (g_pend_has_pid(g_c[i].pid)) {
+                    if (pend_deliver_for(i)) {
+                        g_c[i].waiting_read = 0;
+                        g_c[i].pure_read = 0;
+                    }
                 }
             }
             continue;

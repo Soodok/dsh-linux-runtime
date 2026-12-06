@@ -9,6 +9,7 @@
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <fcntl.h>
+#include <pthread.h>
 
 #define MAXBFD 32
 static int g_binder_fds[MAXBFD];
@@ -26,6 +27,46 @@ static int is_binder_fd(int fd) {
     if (fd < 0) return 0;
     for (int i = 0; i < g_binder_n; i++) if (g_binder_fds[i] == fd) return 1;
     return 0;
+}
+
+// 每个线程一条 broker 连接。
+// 真实 binder 的 fd 是进程级的，但每个线程的读写语义是独立的：libbinder 的线程池线程会阻塞在 read 上
+// 等事务。如果所有线程共用一条 socket，阻塞读会占住流，主线程的 BC_TRANSACTION 收不到回复（cmd 实测卡死）。
+// 所以按 (binder fd, 线程 tid) 惰性地为每个线程建立连接；开 fd 的线程直接复用那条连接。
+#define MAXTH 64
+static int connect_broker(void);
+struct thc { int bfd; long tid; int sock; };
+static struct thc g_thc[MAXTH];
+static int g_thc_n;
+static pthread_mutex_t g_thc_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static long my_tid(void) { return (long)syscall(SYS_gettid); }
+
+static void thc_add(int bfd, int sock) {
+    pthread_mutex_lock(&g_thc_mu);
+    if (g_thc_n < MAXTH) {
+        g_thc[g_thc_n].bfd = bfd;
+        g_thc[g_thc_n].tid = my_tid();
+        g_thc[g_thc_n].sock = sock;
+        g_thc_n++;
+    }
+    pthread_mutex_unlock(&g_thc_mu);
+}
+
+static int conn_for_thread(int bfd) {
+    long tid = my_tid();
+    pthread_mutex_lock(&g_thc_mu);
+    for (int i = 0; i < g_thc_n; i++) {
+        if (g_thc[i].bfd == bfd && g_thc[i].tid == tid) {
+            int s = g_thc[i].sock;
+            pthread_mutex_unlock(&g_thc_mu);
+            return s;
+        }
+    }
+    pthread_mutex_unlock(&g_thc_mu);
+    int s = connect_broker();
+    if (s >= 0) thc_add(bfd, s);
+    return s;
 }
 
 static int connect_broker(void) {
@@ -59,6 +100,7 @@ static int hook_open(const char *path, int flags, mode_t mode) {
     if (is_binder_path(path)) {
         int fd = connect_broker();
         if (fd >= 0 && g_binder_n < MAXBFD) g_binder_fds[g_binder_n++] = fd;
+        if (fd >= 0) thc_add(fd, fd);   // 开 fd 的线程复用这条连接
         return fd;
     }
     return (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode);
@@ -279,10 +321,21 @@ static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
 
     // fd 随帧头 SCM_RIGHTS 发出（内核会在 broker 侧复制出新 fd）
     struct ub_hdr h = { UB_MAGIC, 1, (uint32_t)wlen, (uint32_t)bwr->read_size };
-    if (ub_send_hdr(fd, &h, sfds, snfd) < 0) return -1;
+    if (ub_send_hdr(fd, &h, sfds, snfd) < 0) {
+        if (getenv("UB_TRACE")) { char b[64]; snprintf(b, sizeof(b), "SEND_FAIL errno=%d", errno); shim_trace("", b); }
+        return -1;
+    }
     if (wlen && ub_write_all(fd, wb, wlen) < 0) return -1;
     struct ub_hdr oh;
-    if (ub_recv_hdr(fd, &oh, g_in_fds, &g_in_nfd) < 0 || oh.magic != UB_MAGIC) { drop_in_fds(); return -1; }
+    int rrc = ub_recv_hdr(fd, &oh, g_in_fds, &g_in_nfd);
+    if (rrc < 0 || oh.magic != UB_MAGIC) {
+        if (getenv("UB_TRACE")) {
+            char b[80];
+            snprintf(b, sizeof(b), "RECV_FAIL rc=%d errno=%d magic=%x", rrc, errno, oh.magic);
+            shim_trace("", b);
+        }
+        drop_in_fds(); return -1;
+    }
     if (oh.type != 2) { drop_in_fds(); return -1; }
     bwr->write_consumed = wlen_orig;
     if (oh.read_size) {
@@ -437,7 +490,9 @@ int ioctl(int fd, int req, ...) {
     case BINDER_SET_MAX_THREADS:
         return 0;
     case BINDER_WRITE_READ: {
-        int rc = binder_roundtrip(fd, (struct binder_write_read *)arg);
+        int sock = conn_for_thread(fd);
+        if (sock < 0) return -1;
+        int rc = binder_roundtrip(sock, (struct binder_write_read *)arg);
         if (getenv("UB_TRACE")) {
             char b[40]; int n = 0;
             b[n++] = 'r'; b[n++] = 'c'; b[n++] = '=';

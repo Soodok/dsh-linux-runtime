@@ -53,6 +53,16 @@ check "service check (aidl reg)" "Service demo.aidl: found" "$out"
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 ./client_aidl demo.aidl hi 2>&1)
 check "aidl server txn" "reply=aidl-server:hi" "$out"
 
+# 6) DUMP_TRANSACTION：真实 dumpsys 把自己的输出 fd 随事务交给我们的服务（SCM_RIGHTS），
+#    服务写入后 dumpsys 打印出来。注册名必须是 activity 才会被 dumpsys 选中。
+cleanup
+setsid ./broker </dev/null >/dev/null 2>&1 &
+sleep 1
+setsid env LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so ./server_aidl activity </dev/null >/dev/null 2>&1 &
+sleep 2
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 10 /system/bin/dumpsys activity 2>&1 | head -5)
+check "dumpsys activity (fd passthrough)" "usbinder-dump-ok svc=activity" "$out"
+
 cleanup
 [ "$fail" = 0 ] && echo "ALL PASS" || echo "SOME FAILED"
 exit $fail

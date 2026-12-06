@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 
 #define UB_MAGIC 0x5542494eU   // 'UBIN'
@@ -80,6 +81,76 @@ static inline int ub_read_all(int fd, void *buf, size_t n) {
         ssize_t k = read(fd, p, n);
         if (k <= 0) { if (errno == EINTR) continue; return -1; }
         p += k; n -= (size_t)k;
+    }
+    return 0;
+}
+
+// ---- fd 透传（SCM_RIGHTS）----
+// fd 随帧头一起发：只挂在帧头的第一次 sendmsg 上（帧头 16 字节，内核把 fd 绑在这段数据上）。
+// 接收端必须用 recvmsg 读帧头，才能拿到随帧到达的 fd。
+// 注意：接收到的 fd 是本进程的新 fd 号（内核已复制），调用方负责 close。
+#define UB_MAXFD 16
+
+static inline void ub_close_fds(const int *fds, int nfd) {
+    for (int i = 0; i < nfd; i++) close(fds[i]);
+}
+
+static inline int ub_send_hdr(int sock, const struct ub_hdr *h, const int *fds, int nfd) {
+    if (nfd < 0 || nfd > UB_MAXFD) return -1;
+    const char *p = (const char *)h;
+    size_t left = sizeof(*h);
+    int first = 1;
+    union { struct cmsghdr c; char buf[CMSG_SPACE(sizeof(int) * UB_MAXFD)]; } u;
+    while (left) {
+        struct iovec iov = { (void *)p, left };
+        struct msghdr m;
+        memset(&m, 0, sizeof(m));
+        m.msg_iov = &iov;
+        m.msg_iovlen = 1;
+        if (first && nfd > 0) {
+            m.msg_control = u.buf;
+            m.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)nfd);
+            struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+            c->cmsg_level = SOL_SOCKET;
+            c->cmsg_type = SCM_RIGHTS;
+            c->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfd);
+            memcpy(CMSG_DATA(c), fds, sizeof(int) * (size_t)nfd);
+        }
+        ssize_t k = sendmsg(sock, &m, MSG_NOSIGNAL);
+        if (k < 0) { if (errno == EINTR) continue; return -1; }
+        p += k; left -= (size_t)k; first = 0;
+    }
+    return 0;
+}
+
+// 收帧头并收集随帧到达的 fd 到 fds[]（最多 UB_MAXFD 个，超出的直接 close）
+static inline int ub_recv_hdr(int sock, struct ub_hdr *h, int *fds, int *nfd) {
+    union { struct cmsghdr c; char buf[CMSG_SPACE(sizeof(int) * UB_MAXFD)]; } u;
+    char *p = (char *)h;
+    size_t got = 0;
+    *nfd = 0;
+    while (got < sizeof(*h)) {
+        struct iovec iov = { p + got, sizeof(*h) - got };
+        struct msghdr m;
+        memset(&m, 0, sizeof(m));
+        m.msg_iov = &iov;
+        m.msg_iovlen = 1;
+        m.msg_control = u.buf;
+        m.msg_controllen = sizeof(u.buf);
+        ssize_t k = recvmsg(sock, &m, 0);
+        if (k < 0) { if (errno == EINTR) continue; return -1; }
+        if (k == 0) return -1;
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                const int *src = (const int *)CMSG_DATA(c);
+                for (size_t i = 0; i < n; i++) {
+                    if (*nfd < UB_MAXFD) fds[(*nfd)++] = src[i];
+                    else close(src[i]);
+                }
+            }
+        }
+        got += (size_t)k;
     }
     return 0;
 }

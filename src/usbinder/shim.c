@@ -118,9 +118,14 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
 #define RW_MAX 16384
 static uint8_t g_rw_buf[RW_MAX];
 
-static int rewrite_write_buf(const void *in, size_t inlen, uint8_t *out, size_t outcap, size_t *outlen) {
+// 写方向：parcel 与 offsets 表都拷进本帧（指针改成帧内偏移），并收集 BINDER_TYPE_FD 对象的 fd。
+// 收集到的 fd 不在这里 dup —— 它们是客户端自己的 fd，由 binder_roundtrip 随帧头 SCM_RIGHTS 发出。
+// 帧内布局（每条 BC_TRANSACTION/BC_REPLY）：[cmd][tr][parcel][offsets(u64 x N)]，命令流紧随其后。
+static int rewrite_write_buf(const void *in, size_t inlen, uint8_t *out, size_t outcap, size_t *outlen,
+                             int *fds, int *nfd) {
     const uint8_t *p = (const uint8_t *)in;
     size_t ip = 0, op = 0;
+    *nfd = 0;
     while (ip + 4 <= inlen) {
         uint32_t cmd;
         memcpy(&cmd, p + ip, 4);
@@ -129,24 +134,44 @@ static int rewrite_write_buf(const void *in, size_t inlen, uint8_t *out, size_t 
             if (ip + 4 + sizeof(struct binder_transaction_data) > inlen) return -1;
             struct binder_transaction_data tr;
             memcpy(&tr, p + ip + 4, sizeof(tr));
-            size_t need = 4 + sizeof(tr) + (size_t)tr.data_size;
+            size_t dsz = (size_t)tr.data_size;
+            size_t osz = (size_t)tr.offsets_size;
+            size_t need = 4 + sizeof(tr) + dsz + osz;
             if (op + need > outcap) return -1;
 
             uint8_t *dst = out + op;
             memcpy(dst, &cmd, 4);
-            memcpy(dst + 4, &tr, sizeof(tr));
             uint8_t *payload = dst + 4 + sizeof(tr);
+            size_t poff = op + 4 + sizeof(tr);          // 帧内偏移（相对 out 起点）
 
-            if (tr.data_size) {
-                if (tr.data.ptr.buffer + tr.data_size <= inlen) {
-                    memcpy(payload, p + tr.data.ptr.buffer, (size_t)tr.data_size);
-                } else {
-                    memcpy(payload, (const void *)(uintptr_t)tr.data.ptr.buffer, (size_t)tr.data_size);
-                }
-                struct binder_transaction_data nt = tr;
-                nt.data.ptr.buffer = (binder_uintptr_t)(payload - out);
-                memcpy(dst + 4, &nt, sizeof(nt));
+            struct binder_transaction_data nt = tr;
+            if (dsz) {
+                if (tr.data.ptr.buffer + dsz <= inlen) memcpy(payload, p + tr.data.ptr.buffer, dsz);
+                else memcpy(payload, (const void *)(uintptr_t)tr.data.ptr.buffer, dsz);
             }
+            nt.data.ptr.buffer = (binder_uintptr_t)poff;
+
+            if (osz) {
+                uint8_t *od = payload + dsz;
+                if (tr.data.ptr.offsets + osz <= inlen) memcpy(od, p + tr.data.ptr.offsets, osz);
+                else memcpy(od, (const void *)(uintptr_t)tr.data.ptr.offsets, osz);
+                nt.data.ptr.offsets = (binder_uintptr_t)(poff + dsz);
+                for (size_t j = 0; j + 8 <= osz; j += 8) {
+                    uint64_t o;
+                    memcpy(&o, od + j, 8);
+                    if (o > dsz || dsz - o < 24) continue;      // flat_binder_object 是 24 字节
+                    uint32_t t;
+                    memcpy(&t, payload + o, 4);
+                    if (t != BINDER_TYPE_FD) continue;
+                    if (*nfd >= UB_MAXFD) return -1;
+                    int32_t f;
+                    memcpy(&f, payload + o + 8, 4);             // flat_binder_object.handle = 客户端 fd
+                    fds[(*nfd)++] = f;
+                }
+            } else {
+                nt.data.ptr.offsets = 0;
+            }
+            memcpy(dst + 4, &nt, sizeof(nt));
             op += need;
             ip += 4 + sizeof(tr);
             continue;
@@ -177,6 +202,16 @@ static int rewrite_write_buf(const void *in, size_t inlen, uint8_t *out, size_t 
 
 // 回复方向要反过来：broker 给的 data.ptr.buffer 是帧内偏移，
 // 而 libbinder 需要的是**本进程里的真实指针**（它直接 ipcSetDataReference 解引用）。
+// 随当前帧头到达的 fd（recvmsg 收到）。fixup 会把它们按顺序填进 BINDER_TYPE_FD 对象，
+// 用完（或不匹配）的全部 close，保证不泄漏。
+static int g_in_fds[UB_MAXFD];
+static int g_in_nfd;
+
+static void drop_in_fds(void) {
+    ub_close_fds(g_in_fds, g_in_nfd);
+    g_in_nfd = 0;
+}
+
 static void fixup_read_buf(uint8_t *buf, size_t len) {
     if (len < 4 + sizeof(struct binder_transaction_data)) return;
     uint32_t cmd;
@@ -185,18 +220,32 @@ static void fixup_read_buf(uint8_t *buf, size_t len) {
     struct binder_transaction_data tr;
     memcpy(&tr, buf + 4, sizeof(tr));
     uintptr_t p = (uintptr_t)tr.data.ptr.buffer;
-    int changed = 0;
-    if (tr.data_size && p + tr.data_size <= len) {
-        tr.data.ptr.buffer = (binder_uintptr_t)(buf + p);
-        changed = 1;
-    }
-    // 对象偏移表（offsets）同理：AIDL 返回 IBinder 时必须有它
     uintptr_t q = (uintptr_t)tr.data.ptr.offsets;
-    if (tr.offsets_size && q + tr.offsets_size <= len) {
-        tr.data.ptr.offsets = (binder_uintptr_t)(buf + q);
-        changed = 1;
-    }
+    int data_ok = tr.data_size && p + tr.data_size <= len;
+    int off_ok = tr.offsets_size && q + tr.offsets_size <= len;
+    int changed = 0;
+    if (data_ok) { tr.data.ptr.buffer = (binder_uintptr_t)(buf + p); changed = 1; }
+    // 对象偏移表（offsets）同理：AIDL 返回 IBinder 时必须有它
+    if (off_ok) { tr.data.ptr.offsets = (binder_uintptr_t)(buf + q); changed = 1; }
     if (changed) memcpy(buf + 4, &tr, sizeof(tr));
+
+    // fd 对象：handle 字段换成本进程收到的真实 fd 号（内核等价于 binder 驱动的 fd 翻译）
+    int next = 0;
+    if (data_ok && off_ok) {
+        for (size_t j = 0; j + 8 <= tr.offsets_size; j += 8) {
+            uint64_t o;
+            memcpy(&o, buf + q + j, 8);
+            if (o > tr.data_size || tr.data_size - o < 24) continue;
+            uint8_t *obj = buf + p + o;
+            uint32_t t;
+            memcpy(&t, obj, 4);
+            if (t != BINDER_TYPE_FD) continue;
+            int32_t nfd = next < g_in_nfd ? g_in_fds[next++] : -1;
+            memcpy(obj + 8, &nfd, 4);
+        }
+    }
+    for (int k = next; k < g_in_nfd; k++) close(g_in_fds[k]);
+    g_in_nfd = 0;
 }
 
 static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
@@ -217,20 +266,24 @@ static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
     const void *wb = (const void *)bwr->write_buffer;
     size_t wlen = bwr->write_size;
     size_t wlen_orig = bwr->write_size;
-    if (wlen && rewrite_write_buf(wb, wlen, g_rw_buf, sizeof(g_rw_buf), &wlen) == 0) wb = g_rw_buf;
+    int sfds[UB_MAXFD];
+    int snfd = 0;
+    if (wlen && rewrite_write_buf(wb, wlen, g_rw_buf, sizeof(g_rw_buf), &wlen, sfds, &snfd) == 0) wb = g_rw_buf;
+    else snfd = 0;
 
+    // fd 随帧头 SCM_RIGHTS 发出（内核会在 broker 侧复制出新 fd）
     struct ub_hdr h = { UB_MAGIC, 1, (uint32_t)wlen, (uint32_t)bwr->read_size };
-    if (ub_write_all(fd, &h, sizeof(h)) < 0) return -1;
+    if (ub_send_hdr(fd, &h, sfds, snfd) < 0) return -1;
     if (wlen && ub_write_all(fd, wb, wlen) < 0) return -1;
     struct ub_hdr oh;
-    if (ub_read_all(fd, &oh, sizeof(oh)) < 0 || oh.magic != UB_MAGIC) return -1;
-    if (oh.type != 2) return -1;
+    if (ub_recv_hdr(fd, &oh, g_in_fds, &g_in_nfd) < 0 || oh.magic != UB_MAGIC) { drop_in_fds(); return -1; }
+    if (oh.type != 2) { drop_in_fds(); return -1; }
     bwr->write_consumed = wlen_orig;
     if (oh.read_size) {
         // 单程（read_size=0）请求根本没有读缓冲区；多出来的回复必须丢弃，
         // 否则会写穿客户端的 NULL/短缓冲（实测把 AIBinder 打崩成 -129）。
         if (bwr->read_size >= oh.read_size && bwr->read_buffer) {
-            if (ub_read_all(fd, (void *)bwr->read_buffer, oh.read_size) < 0) return -1;
+            if (ub_read_all(fd, (void *)bwr->read_buffer, oh.read_size) < 0) { drop_in_fds(); return -1; }
             fixup_read_buf((uint8_t *)bwr->read_buffer, oh.read_size);
             bwr->read_consumed = oh.read_size;
             if (getenv("UB_TRACE")) {
@@ -249,7 +302,7 @@ static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
             size_t left = oh.read_size;
             while (left) {
                 size_t chunk = left < sizeof(discard) ? left : sizeof(discard);
-                if (ub_read_all(fd, discard, chunk) < 0) return -1;
+                if (ub_read_all(fd, discard, chunk) < 0) { drop_in_fds(); return -1; }
                 left -= chunk;
             }
             bwr->read_consumed = 0;
@@ -257,6 +310,7 @@ static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
     } else {
         bwr->read_consumed = 0;
     }
+    drop_in_fds();   // 读缓冲没有用掉的 fd（不是 BR_REPLY/BR_TRANSACTION 等）一律关掉
     if (getenv("UB_TRACE")) {
         char b[64]; int n = 0;
         b[n++] = 'R'; b[n++] = 'T'; b[n++] = ' ';

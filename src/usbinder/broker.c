@@ -27,6 +27,8 @@ struct conn {
     uint32_t read_cap;
     uint8_t *out[MAXQ];            // 待投递的帧（BR_TRANSACTION）
     size_t out_len[MAXQ];
+    int out_fds[MAXQ][UB_MAXFD];   // 每个待投递帧携带的 fd（投递后关闭 broker 侧副本）
+    int out_nfd[MAXQ];
     int out_n;
     int reply_wait;                // 有客户端在等这个服务的回复时，记录客户端连接下标
     int client_of;                 // 该事务是哪个客户端发来的（-1 = 不是转发来的）
@@ -36,6 +38,17 @@ static struct conn g_c[MAXCONN];
 static int g_n;
 static uint32_t g_next_handle = 1;
 
+// 当前正在处理的请求帧随帧头到达的 fd。被转发的事务会把它们“拿走”（take_req_fds），
+// 其余的由 serve_conn 结束时统一关闭。
+static int g_req_fds[UB_MAXFD];
+static int g_req_nfd;
+
+static void take_req_fds(int *fds, int *nfd) {
+    memcpy(fds, g_req_fds, sizeof(int) * (size_t)g_req_nfd);
+    *nfd = g_req_nfd;
+    g_req_nfd = 0;
+}
+
 static void send_frame(int fd, uint32_t type, const void *payload, uint32_t len) {
     struct ub_hdr h = { UB_MAGIC, type, len, 0 };
     ub_write_all(fd, &h, sizeof(h));
@@ -43,11 +56,32 @@ static void send_frame(int fd, uint32_t type, const void *payload, uint32_t len)
 }
 
 // 把「读缓冲区」回给请求方（type=2）
-static void reply_read(int fd, const void *buf, uint32_t len) {
-    if (getenv("UB_TRACE_B")) fprintf(stderr, "  REPLY %u bytes\n", len);
+// 带 fd 的读回复：fds 随帧头 SCM_RIGHTS 发给对端（对端内核会复制出新 fd）。
+// 发送完成后 broker 侧的 fd 副本由调用方关闭（这里只负责发送）。
+static void reply_read_fds(int fd, const void *buf, uint32_t len, const int *fds, int nfd) {
+    if (getenv("UB_TRACE_B")) fprintf(stderr, "  REPLY %u bytes fds=%d\n", len, nfd);
     struct ub_hdr h = { UB_MAGIC, 2, 0, len };
-    ub_write_all(fd, &h, sizeof(h));
+    ub_send_hdr(fd, &h, fds, nfd);
     if (len) ub_write_all(fd, buf, len);
+}
+
+static void reply_read(int fd, const void *buf, uint32_t len) {
+    reply_read_fds(fd, buf, len, NULL, 0);
+}
+
+// 投递队首帧（带它自己的 fd），并把队列前移
+static void deliver_queued(int ci) {
+    struct conn *c = &g_c[ci];
+    reply_read_fds(c->fd, c->out[0], (uint32_t)c->out_len[0], c->out_fds[0], c->out_nfd[0]);
+    free(c->out[0]);
+    ub_close_fds(c->out_fds[0], c->out_nfd[0]);
+    for (int j = 1; j < c->out_n; j++) {
+        c->out[j - 1] = c->out[j];
+        c->out_len[j - 1] = c->out_len[j];
+        memcpy(c->out_fds[j - 1], c->out_fds[j], sizeof(c->out_fds[0]));
+        c->out_nfd[j - 1] = c->out_nfd[j];
+    }
+    c->out_n--;
 }
 
 static int find_by_handle(uint32_t h) {
@@ -65,22 +99,27 @@ static uint32_t get_name_from_parcel(const uint8_t *p, size_t n, char *out, size
     return len;
 }
 
-// 组装一个 BR_TRANSACTION 帧：cmd + transaction_data + parcel
-static uint8_t *build_transaction(const struct binder_transaction_data *in,
-                                  const uint8_t *parcel, size_t plen, size_t *outlen) {
-    size_t total = 4 + sizeof(struct binder_transaction_data) + plen;
+// 组装一个 BR_TRANSACTION / BR_REPLY 帧：cmd + transaction_data + parcel + offsets（u64 x N）
+// 偏移都是相对帧起点的帧内偏移（与 shim 的约定一致）。
+static uint8_t *build_txn(uint32_t cmd, const struct binder_transaction_data *in,
+                          const uint8_t *parcel, size_t plen,
+                          const uint8_t *offs, size_t osz, size_t *outlen) {
+    size_t total = 4 + sizeof(struct binder_transaction_data) + plen + osz;
     uint8_t *b = (uint8_t *)calloc(1, total);
     if (!b) return NULL;
-    uint32_t cmd = BR_TRANSACTION;
     memcpy(b, &cmd, 4);
     struct binder_transaction_data tr = *in;
     tr.data_size = (binder_size_t)plen;
     tr.data.ptr.buffer = (binder_uintptr_t)(4 + sizeof(struct binder_transaction_data));
+    tr.offsets_size = (binder_size_t)osz;
+    tr.data.ptr.offsets = osz ? (binder_uintptr_t)(4 + sizeof(struct binder_transaction_data) + plen) : 0;
     memcpy(b + 4, &tr, sizeof(tr));
     if (plen) memcpy(b + 4 + sizeof(tr), parcel, plen);
+    if (osz) memcpy(b + 4 + sizeof(tr) + plen, offs, osz);
     *outlen = total;
     return b;
 }
+
 
 // 真正的 binder 回复：读缓冲里必须是 BR_REPLY 命令 + transaction_data + parcel。
 // 只回 0 字节会让 libbinder 认为"还没回"，原地重试（实测死循环）。
@@ -344,7 +383,14 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             const uint8_t *parcel = wbuf + poff;
             size_t plen = tr.data_size;
             if (poff + plen > wsize) return 0;
-            off += plen;
+            size_t osz = (size_t)tr.offsets_size;
+            size_t ooff = (size_t)tr.data.ptr.offsets;
+            const uint8_t *offp = NULL;
+            if (osz) {
+                if (ooff + osz > wsize) return 0;
+                offp = wbuf + ooff;
+            }
+            off += plen + osz;   // 命令流里 parcel 后面紧跟 offsets 表
 
             if (tr.target.handle == 0) {
                 // 0x5f504e47 / 6 都按 listServices 处理：实测真机 service 二进制的
@@ -391,15 +437,23 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                 return 1;
             }
 
+            // 本事务携带的 fd 随帧一起排队，投递给服务时再 SCM_RIGHTS 发出去
+            int tfds[UB_MAXFD];
+            int tnfd = 0;
+            take_req_fds(tfds, &tnfd);
             size_t flen = 0;
-            uint8_t *frame = build_transaction(&tr, parcel, plen, &flen);
-            if (!frame) { reply_read(g_c[ci].fd, NULL, 0); return 1; }
+            uint8_t *frame = build_txn(BR_TRANSACTION, &tr, parcel, plen, offp, osz, &flen);
+            if (!frame) { ub_close_fds(tfds, tnfd); reply_read(g_c[ci].fd, NULL, 0); return 1; }
             if (g_c[si].out_n < MAXQ) {
-                g_c[si].out[g_c[si].out_n] = frame;
-                g_c[si].out_len[g_c[si].out_n] = flen;
+                int n = g_c[si].out_n;
+                g_c[si].out[n] = frame;
+                g_c[si].out_len[n] = flen;
+                memcpy(g_c[si].out_fds[n], tfds, sizeof(int) * (size_t)tnfd);
+                g_c[si].out_nfd[n] = tnfd;
                 g_c[si].out_n++;
                 g_c[si].client_of = ci;
             } else {
+                ub_close_fds(tfds, tnfd);
                 free(frame);
             }
             if (getenv("UB_TRACE_B")) fprintf(stderr, "  fwd txn conn %d -> svc %d (handle %u)\n", ci, si, tr.target.handle);
@@ -417,21 +471,29 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             const uint8_t *parcel = wbuf + poff;
             size_t plen = tr.data_size;
             if (poff + plen > wsize) return 0;
-            off += plen;
+            size_t osz = (size_t)tr.offsets_size;
+            size_t ooff = (size_t)tr.data.ptr.offsets;
+            const uint8_t *offp = NULL;
+            if (osz) {
+                if (ooff + osz > wsize) return 0;
+                offp = wbuf + ooff;
+            }
+            off += plen + osz;
 
             if (getenv("UB_TRACE_B")) fprintf(stderr, "  reply from conn %d to client %d\n", ci, g_c[ci].client_of);
             int ci_client = g_c[ci].client_of;
+            // 回复携带的 fd 随这一帧转给客户端；不转发时由 serve_conn 统一关闭
             if (ci_client >= 0 && ci_client < g_n && g_c[ci_client].waiting_read) {
-                uint8_t *frame = NULL;
+                int rfds[UB_MAXFD];
+                int rnfd = 0;
+                take_req_fds(rfds, &rnfd);
                 size_t flen = 0;
-                frame = build_transaction(&tr, parcel, plen, &flen);
+                uint8_t *frame = build_txn(BR_REPLY, &tr, parcel, plen, offp, osz, &flen);
                 if (frame) {
-                    uint32_t rcmd = BR_REPLY;
-                    // build_transaction 用的是 BR_TRANSACTION，这里改回 BR_REPLY
-                    memcpy(frame, &rcmd, 4);
-                    reply_read(g_c[ci_client].fd, frame, (uint32_t)flen);
+                    reply_read_fds(g_c[ci_client].fd, frame, (uint32_t)flen, rfds, rnfd);
                     free(frame);
                 }
+                ub_close_fds(rfds, rnfd);
                 g_c[ci_client].waiting_read = 0;
             }
             g_c[ci].client_of = -1;
@@ -461,9 +523,10 @@ static void dump_hex(const char *tag, const uint8_t *p, size_t n) {
     }
 }
 
-static void serve_conn(int ci) {
+static void serve_conn_inner(int ci) {
     struct ub_hdr h;
-    if (ub_read_all(g_c[ci].fd, &h, sizeof(h)) < 0) {
+    // 帧头用 recvmsg 读：随帧到达的 fd 进 g_req_fds，由 take_req_fds 转走或 serve_conn 统一关闭
+    if (ub_recv_hdr(g_c[ci].fd, &h, g_req_fds, &g_req_nfd) < 0) {
         fprintf(stderr, "conn %d closed\n", ci);
         drop_conn(ci);
         return;
@@ -480,10 +543,7 @@ static void serve_conn(int ci) {
     if (!wbuf || h.write_size == 0) {
         // 纯读：有排队就回，没有就挂着
         if (g_c[ci].out_n > 0) {
-            reply_read(g_c[ci].fd, g_c[ci].out[0], (uint32_t)g_c[ci].out_len[0]);
-            free(g_c[ci].out[0]);
-            for (int i = 1; i < g_c[ci].out_n; i++) { g_c[ci].out[i - 1] = g_c[ci].out[i]; g_c[ci].out_len[i - 1] = g_c[ci].out_len[i]; }
-            g_c[ci].out_n--;
+            deliver_queued(ci);
         } else if (getenv("UB_NONBLOCK")) {
             reply_read(g_c[ci].fd, NULL, 0);
         } else {
@@ -514,9 +574,19 @@ static void serve_conn(int ci) {
 // 客户端退出后再回包会触发 SIGPIPE，默认动作是直接杀进程 —— 实测第二个客户端会因此挂死
 static void drop_conn(int ci) {
     close(g_c[ci].fd);
-    for (int i = 0; i < g_c[ci].out_n; i++) free(g_c[ci].out[i]);
+    for (int i = 0; i < g_c[ci].out_n; i++) {
+        free(g_c[ci].out[i]);
+        ub_close_fds(g_c[ci].out_fds[i], g_c[ci].out_nfd[i]);
+    }
     g_c[ci] = g_c[g_n - 1];
     g_n--;
+}
+
+// 每个请求帧处理完后，没有被转走的 fd 统一关闭（否则每帧泄漏一个 fd）
+static void serve_conn(int ci) {
+    serve_conn_inner(ci);
+    ub_close_fds(g_req_fds, g_req_nfd);
+    g_req_nfd = 0;
 }
 
 int main(void) {
@@ -542,10 +612,7 @@ int main(void) {
             // 超时：把排队帧发给正在等的连接
             for (int i = 0; i < g_n; i++) {
                 if (g_c[i].waiting_read && g_c[i].out_n > 0) {
-                    reply_read(g_c[i].fd, g_c[i].out[0], (uint32_t)g_c[i].out_len[0]);
-                    free(g_c[i].out[0]);
-                    for (int j = 1; j < g_c[i].out_n; j++) { g_c[i].out[j-1] = g_c[i].out[j]; g_c[i].out_len[j-1] = g_c[i].out_len[j]; }
-                    g_c[i].out_n--;
+                    deliver_queued(i);
                     g_c[i].waiting_read = 0;
                 }
             }

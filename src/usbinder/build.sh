@@ -19,4 +19,4 @@ CC="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/${TARGET}-clang"
 "$CC" -O2 -Wall -Wextra -o "server_aidl-$ABI" server_aidl.c
 "$CC" -O2 -Wall -Wextra -shared -fPIC -o "libbinder_shim-$ABI.so" shim.c
 "$CC" -O2 -Wall -Wextra -shared -fPIC -o "libprop_shim-$ABI.so" prop_shim.c -ldl
-ls -l prop_shim-$ABI.so 2>/dev/null; ls -l broker-$ABI client-$ABI client_ioctl-$ABI server-$ABI client2-$ABI libbinder_shim-$ABI.so
+ls -l libprop_shim-$ABI.so broker-$ABI client-$ABI client_ioctl-$ABI server-$ABI client2-$ABI libbinder_shim-$ABI.so

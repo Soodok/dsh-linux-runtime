@@ -83,6 +83,7 @@ got transaction code=1 len=13
 | fd 透传（SCM_RIGHTS） | ✅ | 真机 `dumpsys activity` 输出 `usbinder-dump-ok svc=activity` |
 | 真实 AOSP 客户端 `service call` 结构化回复 | ✅ | `Result: Parcel(00000000 00000026 …)` → `aidl-server:android.os.IServiceManager` |
 | 真实 AOSP 客户端 `cmd`（shellCommand + 反向回调） | ✅ | `cmd demo.aidl hello world` → `shell-ok svc=demo.aidl args=hello world`，`cmd-rc=0`；回调描述符须为 `com.android.internal.os.IResultReceiver` |
+| 任务 D：ptrace 版 syscall 服务器（`syscall_server`，不设 LD_PRELOAD） | 🟡 原型 | 未修改的 `service check demo.aidl` → `found`；`service list` 列出 `demo.aidl`；`dumpsys activity` → `usbinder-dump-ok svc=activity`；`toybox echo` 原样输出。**未通**：`cmd` 的反向回调（纯读不阻塞，回调收不到，rc=124） |
 | NDK 客户端事务 | ❌ `AIBinder_transact` = -22 | 真实 binder 上同样复现 ⇒ 客户端用法问题 |
 | 完整 guest（init/zygote/system_server） | ❌ 未开始 | 需系统级 syscall 服务器 |
 

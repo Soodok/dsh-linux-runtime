@@ -58,6 +58,16 @@ check "aidl server txn" "reply=aidl-server:hi" "$out"
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 8 /system/bin/service call demo.aidl 2 s16 android.os.IServiceManager s16 hi 2>&1)
 check "service call (structured reply)" "00000026 00690061 006c0064" "$out"
 
+# 5c) 任务 D：ptrace 版 syscall 服务器（syscall_server）——未修改的 AOSP 客户端，不设 LD_PRELOAD。
+#     toybox 不走 binder，验证跟踪器对普通 syscall 透明；service check 经跟踪进程的 binder 调用看见我们的服务。
+#     负对照：不经跟踪器直接跑同一条 service check，真实 servicemanager 不认识 demo.aidl → "not found"。
+out=$(timeout 10 ./syscall_server /system/bin/toybox echo sysrv-ok 2>/dev/null)
+check "syscall_server runs toybox (no preload)" "sysrv-ok" "$out"
+out=$(timeout 10 ./syscall_server /system/bin/service check demo.aidl 2>/dev/null)
+check "syscall_server service check (unmodified)" "Service demo.aidl: found" "$out"
+out=$(timeout 10 /system/bin/service check demo.aidl 2>&1)
+check "no tracer: service check misses demo.aidl" "Service demo.aidl: not found" "$out"
+
 # 5b) cmd shellCommand：cmd 把 out fd 和 ResultReceiver（它本地的 binder，经 broker 反向投递）交给我们的服务；
 #     服务写 out、回调 send()，cmd 必须收到结果并以 0 退出。负对照：shim 被去掉时输出为空且 rc≠0。
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 10 /system/bin/cmd demo.aidl hello world 2>&1; echo "cmd-rc=$?")
@@ -73,6 +83,9 @@ setsid env LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so ./server_aidl a
 sleep 2
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 10 /system/bin/dumpsys activity 2>&1 | head -5)
 check "dumpsys activity (fd passthrough)" "usbinder-dump-ok svc=activity" "$out"
+# 任务 D：未修改的 dumpsys（它会起线程，跟踪器须一并纳入）经 syscall_server 同样输出我们服务写的文本
+out=$(timeout 20 ./syscall_server /system/bin/dumpsys activity 2>/dev/null | head -5)
+check "syscall_server dumpsys activity (unmodified)" "usbinder-dump-ok svc=activity" "$out"
 
 cleanup
 [ "$fail" = 0 ] && echo "ALL PASS" || echo "SOME FAILED"

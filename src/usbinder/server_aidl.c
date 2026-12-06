@@ -93,6 +93,17 @@ static int find_fd_object(const uint8_t *rbuf, size_t rlen,
     return -1;
 }
 
+// 真实 AOSP 客户端（service call 等）的请求 parcel 前有严格模式头：
+//   int32 strictMode(0x80000000) | int32 workSource(-1) | int32 'SYST'(0x53595354)
+// 有就跳过 12 字节，没有（我们自己的客户端）返回 0。
+static size_t skip_strict_header(const uint8_t *p, size_t n) {
+    if (n < 12) return 0;
+    uint32_t a, c;
+    memcpy(&a, p, 4);
+    memcpy(&c, p + 8, 4);
+    return (a == 0x80000000u && c == 0x53595354u) ? 12 : 0;
+}
+
 int main(int argc, char **argv) {
     const char *name = argc > 1 ? argv[1] : "demo.aidl";
     fd = open("/dev/binder", O_RDWR);
@@ -135,7 +146,8 @@ int main(int argc, char **argv) {
             : (size_t)((const uint8_t *)(uintptr_t)tr.data.ptr.offsets - rbuf);
 
         if (tr.code == DUMP_TXN) {
-            int dfd = find_fd_object(rbuf, bwr.read_consumed, poff, tr.data_size,
+            // parcel 与 offsets 在命令流之外，判界只能用读缓冲容量（read_consumed 只到 [cmd][tr]）
+            int dfd = find_fd_object(rbuf, sizeof(rbuf), poff, tr.data_size,
                                      ooff, tr.offsets_size);
             printf("txn code=DUMP fd=%d\n", dfd);
             fflush(stdout);
@@ -150,7 +162,8 @@ int main(int argc, char **argv) {
         }
 
         char tok[128] = {0}, arg[256] = {0};
-        size_t a = ub_get_string16(rbuf + poff, tr.data_size, 0, tok, sizeof(tok));
+        size_t base = skip_strict_header(rbuf + poff, tr.data_size);
+        size_t a = ub_get_string16(rbuf + poff, tr.data_size, base, tok, sizeof(tok));
         if (a) ub_get_string16(rbuf + poff, tr.data_size, a, arg, sizeof(arg));
         printf("txn code=%u tok=%s arg=%s\n", tr.code, tok, arg);
         fflush(stdout);

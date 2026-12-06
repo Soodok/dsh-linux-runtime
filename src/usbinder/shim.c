@@ -212,11 +212,15 @@ static void drop_in_fds(void) {
     g_in_nfd = 0;
 }
 
-static void fixup_read_buf(uint8_t *buf, size_t len) {
-    if (len < 4 + sizeof(struct binder_transaction_data)) return;
+// 返回 read_consumed 应报告的长度。
+// 真实内核里 parcel 与 offsets 不在命令流里（在 mmap 区），libbinder 只解析 read_consumed 之内的命令。
+// 所以带数据的 BR_REPLY/BR_TRANSACTION 只能报告 [cmd][tr] 这一段；否则 libbinder 会把 parcel 字节
+// 当成下一条命令读，实测读到 0 → "BAD COMMAND 0" → getAndExecuteCommand 中止（ndk_server 的 SIGABRT）。
+static size_t fixup_read_buf(uint8_t *buf, size_t len) {
+    if (len < 4 + sizeof(struct binder_transaction_data)) return len;
     uint32_t cmd;
     memcpy(&cmd, buf, 4);
-    if (cmd != BR_REPLY && cmd != BR_TRANSACTION) return;
+    if (cmd != BR_REPLY && cmd != BR_TRANSACTION) return len;
     struct binder_transaction_data tr;
     memcpy(&tr, buf + 4, sizeof(tr));
     uintptr_t p = (uintptr_t)tr.data.ptr.buffer;
@@ -246,6 +250,8 @@ static void fixup_read_buf(uint8_t *buf, size_t len) {
     }
     for (int k = next; k < g_in_nfd; k++) close(g_in_fds[k]);
     g_in_nfd = 0;
+    if (tr.data_size || tr.offsets_size) return 4 + sizeof(struct binder_transaction_data);
+    return len;
 }
 
 static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
@@ -284,8 +290,7 @@ static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
         // 否则会写穿客户端的 NULL/短缓冲（实测把 AIBinder 打崩成 -129）。
         if (bwr->read_size >= oh.read_size && bwr->read_buffer) {
             if (ub_read_all(fd, (void *)bwr->read_buffer, oh.read_size) < 0) { drop_in_fds(); return -1; }
-            fixup_read_buf((uint8_t *)bwr->read_buffer, oh.read_size);
-            bwr->read_consumed = oh.read_size;
+            bwr->read_consumed = fixup_read_buf((uint8_t *)bwr->read_buffer, oh.read_size);
             if (getenv("UB_TRACE")) {
                 char hex[120]; size_t hn = 0;
                 const uint8_t *rb = (const uint8_t *)bwr->read_buffer;

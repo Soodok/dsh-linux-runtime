@@ -50,7 +50,8 @@ static int transact(uint32_t handle, uint32_t code, const void *data, size_t len
         ? (size_t)rtr.data.ptr.buffer
 
         : (size_t)((const uint8_t *)(uintptr_t)rtr.data.ptr.buffer - rbuf);
-    if (roff + rtr.data_size > bwr.read_consumed) return -1;
+    // parcel 在命令流之外（read_consumed 只覆盖 [cmd][tr]），只能按读缓冲容量判界
+    if (roff + rtr.data_size > sizeof(rbuf)) return -1;
     size_t n = rtr.data_size < outcap ? (size_t)rtr.data_size : outcap;
     if (out && n) memcpy(out, rbuf + roff, n);
     if (outlen) *outlen = n;

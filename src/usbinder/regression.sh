@@ -11,7 +11,7 @@ check() {  # $1=名字 $2=期望子串 $3=实际输出
     esac
 }
 
-cleanup() { pkill -x broker; pkill -x server; rm -f /data/local/tmp/usbinder.sock; }
+cleanup() { pkill -x broker; pkill -x server; pkill -x server_aidl; rm -f /data/local/tmp/usbinder.sock; }
 
 # 1) 自有两进程调用
 cleanup
@@ -52,6 +52,11 @@ out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 /system/bi
 check "service check (aidl reg)" "Service demo.aidl: found" "$out"
 out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 6 ./client_aidl demo.aidl hi 2>&1)
 check "aidl server txn" "reply=aidl-server:hi" "$out"
+# 真实 AOSP 客户端（service call）打到我们的 AIDL 服务：请求里的严格模式头 + SYST 头 + token + 参数
+#   都由服务端解析；回复 = status 0 + String16 长度 0x26(38) "aidl-server:android.os.IServiceManager"，
+#   被真实 libbinder 解码成 Parcel 打印。去掉 shim 时为 "does not exist"，不会匹配。
+out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 8 /system/bin/service call demo.aidl 2 s16 android.os.IServiceManager s16 hi 2>&1)
+check "service call (structured reply)" "00000026 00690061 006c0064" "$out"
 
 # 6) DUMP_TRANSACTION：真实 dumpsys 把自己的输出 fd 随事务交给我们的服务（SCM_RIGHTS），
 #    服务写入后 dumpsys 打印出来。注册名必须是 activity 才会被 dumpsys 选中。

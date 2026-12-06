@@ -79,7 +79,9 @@ got transaction code=1 len=13
 | 真实 `/system/bin/service list` | ✅ | `Found 1 services: 0 demo.echo: []` |
 | 真实 `service check` | ✅ | `Service demo.echo: found` / `not found` |
 | 真实 `getprop` 读我们的属性 | ✅ | `getprop demo.prop` → `usbinder-ok`；`getprop` 列出 `[demo.prop]: [usbinder-ok]` |
-| AIDL 服务注册（libbinder_ndk） | ⚠️ 注册成功，线程池随后 abort | 见 dsh-android 计划文档 |
+| AIDL 服务注册 + 线程池（libbinder_ndk） | ✅ 注册成功且常驻 | `ndk_server` 6 秒超时退出 rc=124（修复前 rc=134，`BAD COMMAND 0`） |
+| fd 透传（SCM_RIGHTS） | ✅ | 真机 `dumpsys activity` 输出 `usbinder-dump-ok svc=activity` |
+| 真实 AOSP 客户端 `service call` 结构化回复 | ✅ | `Result: Parcel(00000000 00000026 …)` → `aidl-server:android.os.IServiceManager` |
 | NDK 客户端事务 | ❌ `AIBinder_transact` = -22 | 真实 binder 上同样复现 ⇒ 客户端用法问题 |
 | 完整 guest（init/zygote/system_server） | ❌ 未开始 | 需系统级 syscall 服务器 |
 
@@ -96,7 +98,8 @@ adb shell "su 2000 sh /data/local/tmp/usbinder/regression.sh"
 
 ## 关键常量（本机实测，不要照抄头文件）
 
-- `BR_SPAWN_LOOPER` = **0x720c**（NDK 头里是 0x720d）
+- `BR_SPAWN_LOOPER` = **0x720d**（`_IO('r',13)`）；旧文档写成 0x720c 是错的——**0x720c 是 `BR_NOOP`**（`_IO('r',12)`）
+- 带数据的 BR_REPLY/BR_TRANSACTION：`read_consumed` 只报告 `4 + sizeof(tr)`，parcel 与 offsets 留在缓冲里（真实内核语义）
 - 事务码：`addService`=**5**、`getService`=**4**、`checkService`=**2**、`listServices`=**6**
 - `getService/checkService` 回复 = **52 字节 + 双偏移 `[20, 0]`**
 - `bwr.write_consumed` 必须上报，否则 libbinder 会把同一批命令反复追加重发

@@ -234,12 +234,35 @@ static long do_bwr(int sock, uint64_t bwr_addr) {
     struct binder_write_read bwr;
     if (!rd(bwr_addr, &bwr, sizeof(bwr))) return -EFAULT;
 
-    // 纯读（线程池 looper 在等工作）：broker 侧会阻塞，原型里不能阻塞整个跟踪循环。
-    // 直接报告"没有数据"，并让出 1ms，libbinder 会再次发起读。
+    // 纯读（线程池 looper 在等工作）：用 type=3 向 broker 要一次「非阻塞读」——
+    // 有排队帧就取回来（反向回调靠这条路径才送得到），没有就立刻回空。
+    // 不能像旧原型那样直接报"没数据"：那样回调永远送不到 tracee，cmd 会挂死。
     if (bwr.write_size == 0 && bwr.read_size > 0) {
-        usleep(1000);
+        struct ub_hdr h3 = { UB_MAGIC, 3, 0, (uint32_t)bwr.read_size };
+        if (ub_send_hdr(sock, &h3, NULL, 0) < 0) return -EIO;
+        struct ub_hdr oh;
+        int rfds[UB_MAXFD], nrf = 0;
+        if (ub_recv_hdr(sock, &oh, rfds, &nrf) < 0) { ub_close_fds(rfds, nrf); return -EIO; }
+        if (nrf) { g_unsupported_fd_reply++; ub_close_fds(rfds, nrf); }
+        if (oh.type != 2 || oh.read_size == 0) {
+            uint64_t zero = 0;
+            if (!wr(bwr_addr + 8, &zero, 8) || !wr(bwr_addr + 32, &zero, 8)) return -EFAULT;
+            usleep(500);
+            return 0;
+        }
+        static uint8_t rtmp[RW_MAX];
+        size_t got = oh.read_size;
+        if (got > sizeof(rtmp)) return -EIO;
+        if (ub_read_all(sock, rtmp, got) < 0) return -EIO;
+        uint64_t rconsumed = 0;
+        if (bwr.read_buffer) {
+            size_t keep = got < bwr.read_size ? got : (size_t)bwr.read_size;
+            rconsumed = fix_reply(rtmp, got, bwr.read_buffer);
+            if (rconsumed > keep) rconsumed = keep;
+            if (!wr(bwr.read_buffer, rtmp, keep)) return -EFAULT;
+        }
         uint64_t zero = 0;
-        if (!wr(bwr_addr + 8, &zero, 8) || !wr(bwr_addr + 32, &zero, 8)) return -EFAULT;
+        if (!wr(bwr_addr + 8, &zero, 8) || !wr(bwr_addr + 32, &rconsumed, 8)) return -EFAULT;
         return 0;
     }
 

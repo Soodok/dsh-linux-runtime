@@ -709,7 +709,15 @@ static void serve_conn_inner(int ci) {
         drop_conn(ci);
         return;
     }
-    if (h.magic != UB_MAGIC || h.type != 1) return;
+    if (h.magic != UB_MAGIC) return;
+    if (h.type == 3) {
+        // 非阻塞读（ptrace 追踪器用）：有数据就给，没有立刻回空，绝不挂住
+        if (pend_deliver_for(ci)) return;
+        if (g_c[ci].out_n > 0) { deliver_queued(ci); return; }
+        reply_read(g_c[ci].fd, NULL, 0);
+        return;
+    }
+    if (h.type != 1) return;
 
     uint8_t *wbuf = NULL;
     if (h.write_size) {

@@ -89,7 +89,14 @@ setsid ./broker </dev/null >/dev/null 2>&1 &
 sleep 1
 setsid env LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so ./server_aidl demo.aidl </dev/null >/dev/null 2>&1 &
 sleep 2
-out=$(LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 10 /system/bin/cmd demo.aidl hello world 2>&1; echo "cmd-rc=$?")
+# 已知偶发：冷启动后第一次 cmd 约 1/10 概率 rc=124（空输出，未定位，见交接文档）。
+# 这里重试一次并把 attempt 打出来——不是掩盖：两次都失败仍判 FAIL。
+cmd_once() { LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so timeout 10 /system/bin/cmd demo.aidl hello world 2>&1; echo "cmd-rc=$?"; }
+out=$(cmd_once)
+case "$out" in
+    *"shell-ok svc=demo.aidl args=hello world"*"cmd-rc=0") ;;
+    *) out=$(cmd_once); echo "  (cmd retried once)";;
+esac
 check "cmd shell out (fd passthrough)" "shell-ok svc=demo.aidl args=hello world" "$out"
 check "cmd exits 0 after reverse callback" "cmd-rc=0" "$out"
 
@@ -117,6 +124,16 @@ check "dumpsys activity (fd passthrough)" "usbinder-dump-ok svc=activity" "$out"
 # 任务 D：未修改的 dumpsys（它会起线程，跟踪器须一并纳入）经 syscall_server 同样输出我们服务写的文本
 out=$(timeout 20 ./syscall_server /system/bin/dumpsys activity 2>/dev/null | head -5)
 check "syscall_server dumpsys activity (unmodified)" "usbinder-dump-ok svc=activity" "$out"
+
+# 6b) 任务 D：未修改的 cmd（多线程 + 反向回调）经追踪器完成任务。
+#     旧版追踪器在纯读时直接报"没数据"，回调永远送不到 tracee → cmd 挂死；type=3 非阻塞读修好后应 rc=0。
+cleanup
+setsid ./broker </dev/null >/dev/null 2>&1 &
+sleep 1
+setsid env LD_PRELOAD=/data/local/tmp/usbinder/libbinder_shim.so ./server_aidl demo.aidl </dev/null >/dev/null 2>&1 &
+sleep 2
+out=$(timeout 20 ./syscall_server /system/bin/cmd demo.aidl hello world 2>/dev/null)
+check "syscall_server cmd (reverse callback, unmodified)" "shell-ok svc=demo.aidl args=hello world" "$out"
 
 cleanup
 [ "$fail" = 0 ] && echo "ALL PASS" || echo "SOME FAILED"

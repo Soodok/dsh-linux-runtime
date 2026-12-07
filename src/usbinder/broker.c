@@ -735,8 +735,8 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                             memset(&t2, 0, sizeof(t2));
                             t2.target.ptr = g_node[nidx].ptr;
                             t2.cookie = g_node[nidx].cookie;
-                            t2.code = B_PING;
-                            t2.flags = TF_ONE_WAY;
+                            t2.code = B_INTERFACE;
+                            t2.flags = 0;   // INTERFACE 需要回复，才能读到接口描述符
                             size_t fl2 = 0;
                             uint8_t *f2 = build_txn(BR_TRANSACTION, &t2, NULL, 0, NULL, 0, &fl2);
                             int d2 = f2 ? pick_reader(g_node[nidx].owner_id, g_node[nidx].owner_pid, 0, 1) : -1;
@@ -883,7 +883,17 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             }
             off += plen + osz;
 
-            if (getenv("UB_TRACE_B")) fprintf(stderr, "  reply from conn %d to client %d\n", ci, g_c[ci].client_of);
+            if (getenv("UB_TRACE_B")) {
+                fprintf(stderr, "  reply from conn %d to client %d len=%zu\n", ci, g_c[ci].client_of, plen);
+                // 把回复里的可打印串抽出来（INTERFACE_TRANSACTION 的回复就是接口描述符）
+                char txt[256]; size_t tn = 0;
+                for (size_t i = 0; i < plen && tn + 1 < sizeof(txt); i++) {
+                    unsigned char ch = parcel[i];
+                    txt[tn++] = (ch >= 32 && ch < 127) ? (char)ch : (ch == 0 ? '|' : '.');
+                }
+                txt[tn] = 0;
+                fprintf(stderr, "  reply text: %s\n", txt);
+            }
             int ci_client = g_c[ci].client_of;
             // 回复携带的 fd 随这一帧转给客户端；不转发时由 serve_conn 统一关闭
             if (ci_client >= 0 && ci_client < g_n && g_c[ci_client].waiting_read) {

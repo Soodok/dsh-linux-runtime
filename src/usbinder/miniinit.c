@@ -198,6 +198,34 @@ static void run_cmd(const char *cmd) {
             fclose(in);
         }
         log_event("copy %s %s", tok[1], tok[2]);
+    } else if ((strcmp(tok[0], "exec") == 0 || strcmp(tok[0], "exec_background") == 0) && nt >= 2) {
+        // R99：exec 等待退出，exec_background 不等
+        pid_t c = fork();
+        if (c == 0) {
+            char *av[8];
+            for (int i = 1; i < nt && i < 8; i++) av[i - 1] = tok[i];
+            av[nt - 1] = NULL;
+            execve(tok[1], av, environ);
+            _exit(127);
+        }
+        if (c > 0) {
+            if (strcmp(tok[0], "exec") == 0) {
+                int st = 0; waitpid(c, &st, 0);
+                log_event("exec %s rc=%d", tok[1], WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+            } else {
+                log_event("exec_background %s pid=%d", tok[1], (int)c);
+            }
+        } else {
+            log_event("exec %s failed to fork", tok[1]);
+        }
+    } else if (strcmp(tok[0], "exec_start") == 0 && nt >= 2) {
+        int i = svc_by_name(tok[1]);
+        if (i >= 0) {
+            pid_t c = spawn(i);
+            int st = 0;
+            if (c > 0) waitpid(c, &st, 0);
+            log_event("exec_start %s rc=%d", tok[1], WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        }
     } else if (strcmp(tok[0], "setprop") == 0 && nt >= 3) {
         // 写进属性文件（与 prop_shim 同一个存储）
         FILE *f = fopen(prop_file(), "a");
@@ -407,7 +435,8 @@ int main(int argc, char **argv) {
                 int uptime = (g_started_at[i] && now_ms() > g_started_at[i]) ? (int)(now_ms() - g_started_at[i]) : -1;
                 g_exits[i]++;
                 g_lastrc[i] = rc;
-                int failed = (rc != 0 || (uptime >= 0 && uptime < 1000));
+                // oneshot 本来就是短命命令，只有 rc≠0 才算失败
+                int failed = (rc != 0 || (!s->oneshot && uptime >= 0 && uptime < 1000));
                 if (failed) g_fails[i]++;
                 printf("exit %s pid=%d rc=%d uptime=%d%s\n", s->name, (int)p, rc, uptime, failed ? " FAILED" : "");
                 log_event("exit %s pid=%d rc=%d uptime=%d%s", s->name, (int)p, rc, uptime, failed ? " failed" : "");

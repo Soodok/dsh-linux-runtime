@@ -104,7 +104,11 @@ static const char *pm_maybe_rewrite(const char *path, int flags, int *reject) {
     return buf;
 }
 
+static int ub_attr_fd(const char *path);   // 定义在后部
+
 static int hook_open(const char *path, int flags, mode_t mode) {
+    int afd = ub_attr_fd(path);
+    if (afd >= 0) return afd;
     int reject = 0;
     const char *rp = pm_maybe_rewrite(path, flags, &reject);
     if (reject) { errno = EROFS; return -1; }
@@ -125,6 +129,31 @@ static int hook_open(const char *path, int flags, mode_t mode) {
 int open(const char *path, int flags, ...) {
     va_list ap; va_start(ap, flags); mode_t mode = (mode_t)va_arg(ap, int); va_end(ap);
     return hook_open(path, flags, mode);
+}
+
+// ---- M2 合成层：SELinux 标签与 uid/gid 伪装（R42/R43）----
+// 只在显式设置环境变量时生效，避免默认改变真实二进制看到的值。
+static int ub_env_uid(void) {
+    const char *v = getenv("UB_FAKE_UID");
+    return (v && v[0]) ? atoi(v) : -1;
+}
+uid_t getuid(void)  { int u = ub_env_uid(); return u >= 0 ? (uid_t)u : (uid_t)syscall(SYS_getuid); }
+uid_t geteuid(void) { int u = ub_env_uid(); return u >= 0 ? (uid_t)u : (uid_t)syscall(SYS_geteuid); }
+gid_t getgid(void)  { int u = ub_env_uid(); return u >= 0 ? (gid_t)u : (gid_t)syscall(SYS_getgid); }
+gid_t getegid(void) { int u = ub_env_uid(); return u >= 0 ? (gid_t)u : (gid_t)syscall(SYS_getegid); }
+
+// /proc/self/attr/current：用 memfd 提供可配置标签（真实文件在 enforcing 下不可写）
+static int ub_attr_fd(const char *path) {
+    const char *lab = getenv("UB_FAKE_LABEL");
+    if (!lab || !lab[0]) return -1;
+    if (strcmp(path, "/proc/self/attr/current") != 0 && strcmp(path, "/proc/thread-self/attr/current") != 0)
+        return -1;
+    int fd = (int)syscall(SYS_memfd_create, "attr_current", 0);
+    if (fd < 0) return -1;
+    size_t n = strlen(lab);
+    if (syscall(SYS_write, fd, lab, n) != (long)n) { syscall(SYS_close, fd); return -1; }
+    syscall(SYS_lseek, fd, 0, SEEK_SET);
+    return fd;
 }
 
 // ---- M2：文件元数据族（toybox 的 UND 符号实测：stat/lstat/fstatat/access/faccessat/readlink/readlinkat）----

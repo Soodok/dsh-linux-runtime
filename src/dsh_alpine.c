@@ -1902,7 +1902,12 @@ static int is_host_passthrough(const char *p) {
     for (int i = 0; i < (int)(sizeof(prefix)/sizeof(prefix[0])); i++) {
         const char *a = prefix[i]; const char *b = p;
         while (*a && *a == *b) { a++; b++; }
-        if (*a == 0) return 1;   // 前缀匹配成功
+        // 必须落在路径边界上（v1.8.x，2026-12-07 实测定位）。
+        //   早期只做裸前缀比较，于是 /sys 命中 /system —— guest 里的 /system 被静默
+        //   当成宿主 /system 透传：ls /system 能看到宿主目录、touch 返回 EROFS，
+        //   看起来"很对"，但 bionic 的 guest_is_bionic() 走 rootfs 解析找不到
+        //   /system/bin/* ，exec 一律 127。这个假象骗过一次判据（R38）。
+        if (*a == 0 && (*b == 0 || *b == (char)47)) return 1;
     }
     return 0;
 }

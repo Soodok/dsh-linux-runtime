@@ -74,10 +74,12 @@ static pid_t spawn(int i) {
 
     // 环境：把每个 socket 的 fd 以 ANDROID_SOCKET_<name> 传下去
     char envs[RC_MAX][96];
-    char *envp[RC_MAX + 8];
+    static char *envp[RC_MAX + 256];
     extern char **environ;
     int en = 0;
-    for (char **e = environ; *e && en < 8; e++) envp[en++] = *e;
+    // 必须把**父进程全部环境**传下去：早先只拷了前 8 个，LD_PRELOAD/USBINDER_SOCK 落在后面，
+    // 结果被 miniinit 拉起的服务拿不到 shim，binder 调用全走真实内核（表现得像"没注册"）。
+    for (char **e = environ; *e && en < 250; e++) envp[en++] = *e;
     for (int k = 0; k < g_rc.nsock && k < RC_MAX; k++) {
         if (g_sockfd[k] < 0) continue;
         snprintf(envs[k], sizeof(envs[k]), "ANDROID_SOCKET_%s=%d", g_rc.sock[k].name, g_sockfd[k]);

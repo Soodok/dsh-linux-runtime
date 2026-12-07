@@ -77,7 +77,15 @@ static int connect_broker(void) {
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
     strncpy(sa.sun_path, ub_sock_path(), sizeof(sa.sun_path) - 1);
-    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
+    // connect 重试：init 按顺序拉起服务时，被拉起的服务可能比 broker 先跑起来
+    // （实测：miniinit 里 broker 与 drmserver 几乎同时 start，drmserver 连不上就直接失败）。
+    int rc = -1;
+    for (int i = 0; i < 40; i++) {          // 最多约 2s
+        rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+        if (rc == 0) break;
+        usleep(50 * 1000);
+    }
+    if (rc < 0) { close(fd); return -1; }
     return fd;
 }
 

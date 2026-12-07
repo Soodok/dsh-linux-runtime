@@ -531,8 +531,10 @@ static void handle_add_service(int ci, const uint8_t *parcel, size_t plen, uint3
     tr.data_size = 4;
     tr.data.ptr.buffer = 4 + sizeof(tr);
     memcpy(rbuf + 4, &tr, sizeof(tr));
-    uint32_t h = g_c[ci].handle;
-    memcpy(rbuf + 4 + sizeof(tr), &h, 4);
+    // 这里必须回 **status=0**（AIDL 的 addService 是 void 返回，客户端把 parcel 首字当 status）。
+    // 早先误写成 handle：incidentd 因此报 "Failed to add service"（status=1）后退出。
+    int32_t add_st = 0;
+    memcpy(rbuf + 4 + sizeof(tr), &add_st, 4);
     reply_read(g_c[ci].fd, rbuf, tr.data_size + tr.data.ptr.buffer);
     (void)read_cap;
 }

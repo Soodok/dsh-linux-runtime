@@ -714,6 +714,46 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                 }
                 fprintf(stderr, "  FAKE activity code=%u size=%zu osz=%zu nobj=%d oneway=%d\n",
                         tr.code, plen, osz, nobj, (tr.flags & 1) ? 1 : 0);
+                // attachApplication 里带的是 IApplicationThread（binder 对象）：登记成节点，
+                // 然后给它发一个 PING（oneway），验证「AMS 回调应用」这条通道是否通。
+                if (tr.code == 25 && nobj > 0) {
+                    for (size_t i = 0; i + 8 <= osz; i += 8) {
+                        uint64_t o;
+                        memcpy(&o, offp + i, 8);
+                        if (o + 24 > plen) continue;
+                        uint32_t ty;
+                        memcpy(&ty, parcel + o, 4);
+                        if (ty != BINDER_TYPE_BINDER && ty != BINDER_TYPE_WEAK_BINDER) continue;
+                        uint64_t appptr, appcookie;
+                        memcpy(&appptr, parcel + o + 8, 8);
+                        memcpy(&appcookie, parcel + o + 16, 8);
+                        uint32_t nh = node_for(g_c[ci].id, g_c[ci].pid, appptr, appcookie);
+                        fprintf(stderr, "  app thread node=%u ptr=%llx\n", nh, (unsigned long long)appptr);
+                        int nidx = nh ? find_node(nh) : -1;
+                        if (nidx >= 0) {
+                            struct binder_transaction_data t2;
+                            memset(&t2, 0, sizeof(t2));
+                            t2.target.ptr = g_node[nidx].ptr;
+                            t2.cookie = g_node[nidx].cookie;
+                            t2.code = B_PING;
+                            t2.flags = TF_ONE_WAY;
+                            size_t fl2 = 0;
+                            uint8_t *f2 = build_txn(BR_TRANSACTION, &t2, NULL, 0, NULL, 0, &fl2);
+                            int d2 = f2 ? pick_reader(g_node[nidx].owner_id, g_node[nidx].owner_pid, 0, 1) : -1;
+                            if (f2 && d2 >= 0 && g_c[d2].out_n < MAXQ) {
+                                g_c[d2].out[g_c[d2].out_n] = f2;
+                                g_c[d2].out_len[g_c[d2].out_n] = fl2;
+                                g_c[d2].out_nfd[g_c[d2].out_n] = 0;
+                                g_c[d2].out_n++;
+                                fprintf(stderr, "  PING -> app thread queued (dest=%d)\n", d2);
+                            } else {
+                                fprintf(stderr, "  PING -> app thread failed (f2=%p dest=%d)\n", (void *)f2, d2);
+                                free(f2);
+                            }
+                        }
+                        break;
+                    }
+                }
                 uint8_t rep[16];
                 memset(rep, 0, sizeof(rep));
                 send_br_reply(g_c[ci].fd, rep, 8);

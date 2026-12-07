@@ -100,6 +100,22 @@ static void log_event(const char *fmt, ...) {
     fclose(f);
 }
 
+// R82/R83：崩溃统计与失败上报
+static const char *g_statsf = "/data/local/tmp/guest/dev/init.stats";
+static int g_starts[MAXP], g_exits[MAXP], g_fails[MAXP], g_lastrc[MAXP];
+static long long g_started_at[MAXP];
+
+static void stats_dump(void) {
+    FILE *f = fopen(g_statsf, "w");
+    if (!f) return;
+    for (int i = 0; i < g_np; i++) {
+        const struct rc_service *s = &g_rc.svc[g_p[i].idx];
+        fprintf(f, "service %s starts=%d exits=%d fails=%d last_rc=%d restarts=%d\n",
+                s->name, g_starts[i], g_exits[i], g_fails[i], g_lastrc[i], g_p[i].restarts);
+    }
+    fclose(f);
+}
+
 static void state_dump(void) {
     FILE *f = fopen(g_statef, "w");
     if (!f) return;
@@ -173,9 +189,11 @@ static void run_actions(void) {
                     k = g_np++;
                     memset(&g_p[k], 0, sizeof(g_p[k]));
                     g_p[k].idx = i;
+                    g_starts[k] = 0; g_exits[k] = 0; g_fails[k] = 0; g_lastrc[k] = 0;
                 }
                 if (g_p[k].pid) continue;
                 g_p[k].pid = spawn(i);
+                g_starts[k]++; g_started_at[k] = now_ms();
                 g_p[k].done = 0;
                 printf("trigger-start %s pid=%d\n", g_rc.svc[i].name, (int)g_p[k].pid);
                 log_event("start %s pid=%d (trigger)", g_rc.svc[i].name, (int)g_p[k].pid);
@@ -279,7 +297,9 @@ int main(int argc, char **argv) {
         int i = order[oi];
         if (g_rc.svc[i].disabled) { printf("skip %s (disabled)\n", g_rc.svc[i].name); continue; }
         g_p[g_np].idx = i;
+        g_starts[g_np] = 0; g_exits[g_np] = 0; g_fails[g_np] = 0; g_lastrc[g_np] = 0;
         g_p[g_np].pid = spawn(i);
+        g_starts[g_np]++; g_started_at[g_np] = now_ms();
         g_p[g_np].started = 1;
         printf("start %s pid=%d\n", g_rc.svc[i].name, (int)g_p[g_np].pid);
         log_event("start %s pid=%d class=%s", g_rc.svc[i].name, (int)g_p[g_np].pid, g_rc.svc[i].klass);
@@ -294,8 +314,14 @@ int main(int argc, char **argv) {
             for (int i = 0; i < g_np; i++) {
                 if (g_p[i].pid != p) continue;
                 const struct rc_service *s = &g_rc.svc[g_p[i].idx];
-                printf("exit %s pid=%d rc=%d\n", s->name, (int)p, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
-                log_event("exit %s pid=%d rc=%d", s->name, (int)p, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+                int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                int uptime = (g_started_at[i] && now_ms() > g_started_at[i]) ? (int)(now_ms() - g_started_at[i]) : -1;
+                g_exits[i]++;
+                g_lastrc[i] = rc;
+                int failed = (rc != 0 || (uptime >= 0 && uptime < 1000));
+                if (failed) g_fails[i]++;
+                printf("exit %s pid=%d rc=%d uptime=%d%s\n", s->name, (int)p, rc, uptime, failed ? " FAILED" : "");
+                log_event("exit %s pid=%d rc=%d uptime=%d%s", s->name, (int)p, rc, uptime, failed ? " failed" : "");
                 if (s->oneshot) { g_p[i].done = 1; g_p[i].pid = 0; break; }
                 // 非 oneshot：按退避重拉（200ms 起，最长 5s；真实 init 是 5s 固定）
                 g_p[i].restarts++;
@@ -313,12 +339,14 @@ int main(int argc, char **argv) {
             if (g_p[i].pid == 0 && !g_p[i].done && g_p[i].next_ms && now_ms() >= g_p[i].next_ms) {
                 g_p[i].next_ms = 0;
                 g_p[i].pid = spawn(g_p[i].idx);
+                g_starts[i]++; g_started_at[i] = now_ms();
                 printf("restart %s pid=%d (#%d)\n", g_rc.svc[g_p[i].idx].name, (int)g_p[i].pid, g_p[i].restarts);
                 log_event("restart %s pid=%d restart=%d", g_rc.svc[g_p[i].idx].name, (int)g_p[i].pid, g_p[i].restarts);
             }
         }
         run_actions();
         state_dump();
+        stats_dump();
         if (g_run_seconds && (time(NULL) - t0) >= g_run_seconds) break;
         usleep(100 * 1000);
     }

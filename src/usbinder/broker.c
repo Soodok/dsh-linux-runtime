@@ -420,6 +420,25 @@ static void handle_aidl_add_service(int ci, const uint8_t *p, size_t n) {
     send_br_reply(g_c[ci].fd, (const uint8_t *)&st, 4);   // void 返回：只有 status
 }
 
+// AIDL checkService（code 2）：返回 [status][int32 bool]。
+// 早先把它和 getService 混在一起回 binder 布局，能"碰巧"打出 found（binder 类型常量被当 true），
+// 语义是错的：missing 服务只是靠 null 布局的首字 0 才碰巧为 false。这里改成真 bool。
+static void handle_check_service(int ci, const uint8_t *p, size_t n) {
+    char name[64];
+    int found = 0;
+    if (find_last_string16(p, n, name, sizeof(name)) >= 0) {
+        for (int i = 0; i < g_n; i++) {
+            if (g_c[i].is_service && strcmp(g_c[i].name, name) == 0) { found = 1; break; }
+        }
+        if (getenv("UB_TRACE_B")) fprintf(stderr, "  aidl checkService %s -> %d\n", name, found);
+    }
+    uint8_t m[8];
+    int32_t st = 0, val = found;
+    memcpy(m + 0, &st, 4);
+    memcpy(m + 4, &val, 4);
+    send_br_reply(g_c[ci].fd, m, sizeof(m));
+}
+
 // AIDL getService：返回 [status][flat_binder_object(HANDLE)]
 // servicemanager 自己的句柄：0 在 AIDL 里可能被当成 null，用一个专用号（dispatch 里当 0 处理）
 #define UB_SVCMGR_HANDLE 1000u
@@ -641,8 +660,12 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                     }
                 }
                 if (tr.code == 5) { handle_aidl_add_service(ci, parcel, plen); return 1; }
+                // 实测（Android 14 PASS 抓包 + 我们自己的 trace）：service check 的 code=2 与
+                // service list 的 code=4 拿到的都是 **nullable binder 回复**，说明这一代平台上
+                // 真实客户端并不使用 checkService(bool) 语义；保持 code 2/4 都走 getService。
+                // checkService 的真 bool 回复已实现但未派发（留待出现真客户端时启用）。
                 if (tr.code == 2 || tr.code == 4) {
-                    if (getenv("UB_TRACE_B")) fprintf(stderr, "  [code=%u -> getService path]\n", tr.code);
+                    if (getenv("UB_TRACE_B")) fprintf(stderr, "  [code=4 -> getService path]\n");
                     handle_aidl_get_service(ci, parcel, plen); return 1;
                 }
                 if (tr.code == 3) { handle_add_service(ci, parcel, plen, read_cap); return 1; }

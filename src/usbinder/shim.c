@@ -158,7 +158,9 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
 // 解引用会读到垃圾。所以转发前要把 parcel 拷进本帧、把指针改写成帧内偏移。
 // 判断依据：ptr + size 落在写缓冲内 => 已经是偏移（我们自己的客户端就是这种）。
 #define RW_MAX 16384
-static uint8_t g_rw_buf[RW_MAX];
+// 每线程一份：cmd 这类客户端有主线程 + looper 线程，两个线程会同时走 binder 往返。
+// 共享静态缓冲会让两个线程互相踩帧（实测表现：ping 的帧被写成空帧 → broker 回 0 字节 → 客户端永久等回复）。
+static __thread uint8_t g_rw_buf[RW_MAX];
 
 // 写方向：parcel 与 offsets 表都拷进本帧（指针改成帧内偏移），并收集 BINDER_TYPE_FD 对象的 fd。
 // 收集到的 fd 不在这里 dup —— 它们是客户端自己的 fd，由 binder_roundtrip 随帧头 SCM_RIGHTS 发出。

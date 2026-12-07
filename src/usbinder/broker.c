@@ -72,6 +72,7 @@ static void reply_read_fds(int fd, const void *buf, uint32_t len, const int *fds
 }
 
 static void reply_read(int fd, const void *buf, uint32_t len) {
+    if (getenv("UB_FRAME_LOG")) fprintf(stderr, "REPLY fd=%d len=%u\n", fd, len);
     reply_read_fds(fd, buf, len, NULL, 0);
 }
 
@@ -833,15 +834,27 @@ static void dump_hex(const char *tag, const uint8_t *p, size_t n) {
     }
 }
 
+// 无条件记录每帧（排障用；量小，正常跑也就几十行）
+static void ub_frame_log(int ci, const char *tag, const struct ub_hdr *h) {
+    if (getenv("UB_FRAME_LOG")) fprintf(stderr, "FRAME %s ci=%d type=%u w=%u r=%u\n",
+                                         tag, ci, h->type, h->write_size, h->read_size);
+}
+
 static void serve_conn_inner(int ci) {
     struct ub_hdr h;
     // 帧头用 recvmsg 读：随帧到达的 fd 进 g_req_fds，由 take_req_fds 转走或 serve_conn 统一关闭
+    errno = 0;
     if (ub_recv_hdr(g_c[ci].fd, &h, g_req_fds, &g_req_nfd) < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return;   // 只是这次没凑齐，连接保留
         fprintf(stderr, "conn %d closed\n", ci);
         drop_conn(ci);
         return;
     }
-    if (h.magic != UB_MAGIC) return;
+    if (h.magic != UB_MAGIC) {
+        fprintf(stderr, "FRAME ci=%d BAD MAGIC %u\n", ci, h.magic);
+        return;
+    }
+    ub_frame_log(ci, "in", &h);
     if (h.type == 3) {
         // 非阻塞读（ptrace 追踪器用）：有数据就给，没有立刻回空，绝不挂住
         if (pend_deliver_for(ci)) return;
@@ -855,7 +868,13 @@ static void serve_conn_inner(int ci) {
     if (h.write_size) {
         wbuf = (uint8_t *)calloc(1, h.write_size);
         if (!wbuf) return;
-        if (ub_read_all(g_c[ci].fd, wbuf, h.write_size) < 0) { free(wbuf); return; }
+        if (ub_read_all(g_c[ci].fd, wbuf, h.write_size) < 0) {
+            // 头已经读了、体没读全 → 流已错位，只能断
+            fprintf(stderr, "conn %d payload short, dropping\n", ci);
+            free(wbuf);
+            drop_conn(ci);
+            return;
+        }
     }
 
     if (!wbuf || h.write_size == 0) {
@@ -960,6 +979,10 @@ int main(void) {
                 struct ucred uc;
                 socklen_t ul = sizeof(uc);
                 g_c[g_n].pid = getsockopt(c, SOL_SOCKET, SO_PEERCRED, &uc, &ul) == 0 ? (int)uc.pid : -1;
+                // 读超时：防止某个连接只发了半个帧就把整个单线程 broker 挂住
+                // （实测现象：冷启 cmd 偶发挂死，wchan=unix_stream_read_generic，broker 日志无任何帧）
+                struct timeval tv_rcv = { 0, 100 * 1000 };
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv_rcv, sizeof(tv_rcv));
                 g_c[g_n].id = g_next_id++;
                 g_n++;
             } else if (c >= 0) {

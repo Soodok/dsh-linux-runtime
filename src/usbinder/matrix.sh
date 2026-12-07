@@ -37,6 +37,9 @@ if [ "$mode" = "negative" ]; then
     # 负对照：不加载 shim，客户端会直接问真实系统 servicemanager（那里有 287 个服务）
     out=$(timeout 8 /system/bin/service list 2>&1)
     chk "negative: real system has many services (so our 1-service list is discriminating)" "Found 2" "$out"
+    # 负对照：不加载 shim 时 UB_FAKE_UID 不该生效（证明 uid 合成是我们做的，不是系统给的）
+    out=$(UB_FAKE_UID=10123 /system/bin/toybox id 2>&1)
+    chk "negative: fake uid needs shim" "uid=0" "$out"
     echo "pass=$pass fail=$fail"
     [ $fail -eq 0 ] && echo NEGATIVE_CONTROL_OK || echo NEGATIVE_CONTROL_BAD
     exit 0
@@ -66,6 +69,20 @@ pkill -x drmserver
 sleep 1
 out=$(LD_PRELOAD=./libbinder_shim.so timeout 8 /system/bin/service check drm.drmManager 2>&1)
 chk "registration dropped after crash" "Service drm.drmManager: not found" "$out"
+# ---- M2：文件视图（guest 树存在时才有意义）----
+if [ -e /data/local/tmp/guest/system ]; then
+    out=$(LD_PRELOAD=./libbinder_shim.so /system/bin/toybox ls /system/bin 2>/dev/null | wc -l)
+    chk "M2: ls /system/bin has entries" "4" "$(echo "$out" | cut -c1)"
+    out=$(LD_PRELOAD=./libbinder_shim.so /system/bin/toybox stat -c '%s %n' /system/build.prop 2>&1)
+    chk "M2: stat /system/build.prop" "/system/build.prop" "$out"
+    out=$(LD_PRELOAD=./libbinder_shim.so /system/bin/toybox touch /system/zz 2>&1)
+    chk "M2: write /system is EROFS" "Read-only file system" "$out"
+    out=$(UB_FAKE_UID=10123 LD_PRELOAD=./libbinder_shim.so /system/bin/toybox id 2>&1)
+    chk "M2: fake uid" "uid=10123" "$out"
+    out=$(UB_FAKE_LABEL=u:r:shell:s0 LD_PRELOAD=./libbinder_shim.so /system/bin/toybox cat /proc/self/attr/current 2>&1)
+    chk "M2: fake selinux label" "u:r:shell:s0" "$out"
+fi
+
 cleanup
 echo "pass=$pass fail=$fail"
 [ $fail -eq 0 ] && echo MATRIX_PASS || echo MATRIX_FAIL

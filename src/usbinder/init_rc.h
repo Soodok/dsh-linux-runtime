@@ -78,11 +78,11 @@ static inline int rc_parse(const char *text, struct rc_ctx *c) {
         while (l && isspace((unsigned char)s[l - 1])) s[--l] = 0;
         if (!*s) continue;
 
-        if (strncmp(s, "on property:", 12) == 0) {
+        if (strncmp(s, "on ", 3) == 0) {
             if (c->nact >= RC_MAX) continue;
             cur = NULL;
             cur_act = &c->act[c->nact++];
-            snprintf(cur_act->trigger, sizeof(cur_act->trigger), "%s", s + 12);
+            snprintf(cur_act->trigger, sizeof(cur_act->trigger), "%s", s + 3);
             continue;
         }
         if (cur_act && !cur) {

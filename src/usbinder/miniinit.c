@@ -161,14 +161,69 @@ static int svc_by_name(const char *name) {
 
 static pid_t spawn(int i);   // 定义在后部
 
+// R97：on 段里的动作指令（chmod/mkdir/chown/write/copy/setprop）
+static void run_cmd(const char *cmd) {
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", cmd);
+    char *tok[8]; int nt = 0;
+    for (char *t = strtok(buf, " \t"); t && nt < 8; t = strtok(NULL, " \t")) tok[nt++] = t;
+    if (nt == 0) return;
+
+    if (strcmp(tok[0], "mkdir") == 0 && nt >= 2) {
+        int mode = (nt >= 3) ? (int)strtol(tok[2], NULL, 8) : 0755;
+        mkdir_p(tok[1]);
+        chmod(tok[1], (mode_t)mode);
+        log_event("mkdir %s mode=%04o", tok[1], mode);
+    } else if (strcmp(tok[0], "chmod") == 0 && nt >= 3) {
+        int mode = (int)strtol(tok[1], NULL, 8);
+        chmod(tok[2], (mode_t)mode);
+        log_event("chmod %04o %s", mode, tok[2]);
+    } else if (strcmp(tok[0], "chown") == 0 && nt >= 4) {
+        int uid = rc_id(tok[1]), gid = rc_id(tok[2]);
+        if (uid >= 0 || gid >= 0) chown(tok[3], (uid_t)uid, (gid_t)gid);
+        log_event("chown %s %s %s", tok[1], tok[2], tok[3]);
+    } else if (strcmp(tok[0], "write") == 0 && nt >= 3) {
+        FILE *f = fopen(tok[1], "w");
+        if (f) { fputs(tok[2], f); fputc('\n', f); fclose(f); }
+        log_event("write %s \"%s\"", tok[1], tok[2]);
+    } else if (strcmp(tok[0], "copy") == 0 && nt >= 3) {
+        FILE *in = fopen(tok[1], "rb");
+        if (in) {
+            FILE *out = fopen(tok[2], "wb");
+            if (out) {
+                char b[4096]; size_t n;
+                while ((n = fread(b, 1, sizeof(b), in)) > 0) fwrite(b, 1, n, out);
+                fclose(out);
+            }
+            fclose(in);
+        }
+        log_event("copy %s %s", tok[1], tok[2]);
+    } else if (strcmp(tok[0], "setprop") == 0 && nt >= 3) {
+        // 写进属性文件（与 prop_shim 同一个存储）
+        FILE *f = fopen(prop_file(), "a");
+        if (f) { fprintf(f, "%s=%s\n", tok[1], tok[2]); fclose(f); }
+        log_event("setprop %s=%s", tok[1], tok[2]);
+    }
+}
+
 static void run_actions(void) {
     static int fired[RC_MAX];
     for (int a = 0; a < g_rc.nact; a++) {
         if (fired[a]) continue;
         char key[96], want[96];
-        snprintf(key, sizeof(key), "%s", g_rc.act[a].trigger);
+        const char *trig = g_rc.act[a].trigger;
+        if (strncmp(trig, "property:", 9) == 0) trig += 9;   // on property:NAME=VALUE
+        snprintf(key, sizeof(key), "%s", trig);
         char *eq = strchr(key, '=');
-        if (!eq) continue;
+        if (!eq) {
+            // R97：on boot —— 启动时执行一次
+            if (strcmp(key, "boot") == 0) {
+                fired[a] = 1;
+                log_event("trigger boot (%d cmds)", g_rc.act[a].ncmd);
+                for (int c = 0; c < g_rc.act[a].ncmd; c++) run_cmd(g_rc.act[a].cmds[c]);
+            }
+            continue;
+        }
         *eq = 0;
         snprintf(want, sizeof(want), "%s", eq + 1);
         char cur[128];
@@ -205,6 +260,8 @@ static void run_actions(void) {
                         log_event("stop %s pid=%d (trigger)", g_rc.svc[i].name, (int)g_p[k].pid);
                     }
                 }
+            } else {
+                run_cmd(cmd);
             }
         }
     }

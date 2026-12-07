@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 #include <sys/un.h>
 #include <grp.h>
+#include <stdarg.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -68,6 +69,33 @@ static int mksock(const struct rc_socket *k) {
     if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);   // init 的 socket 必须被继承
     chmod(sa.sun_path, 0660);
     return fd;
+}
+
+// R75：结构化状态与事件日志
+static const char *g_statef = "/data/local/tmp/guest/dev/init.state";
+static const char *g_logf = "/data/local/tmp/guest/dev/init.log";
+
+static void log_event(const char *fmt, ...) {
+    FILE *f = fopen(g_logf, "a");
+    if (!f) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    fprintf(f, "%lld.%03ld ", (long long)ts.tv_sec, ts.tv_nsec / 1000000);
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+static void state_dump(void) {
+    FILE *f = fopen(g_statef, "w");
+    if (!f) return;
+    for (int i = 0; i < g_np; i++) {
+        const struct rc_service *s = &g_rc.svc[g_p[i].idx];
+        const char *st = g_p[i].done ? "done" : (g_p[i].pid ? "running" : "stopped");
+        fprintf(f, "service %s pid=%d restarts=%d state=%s class=%s\n",
+                s->name, (int)g_p[i].pid, g_p[i].restarts, st, s->klass);
+    }
+    fclose(f);
 }
 
 static pid_t spawn(int i) {
@@ -144,6 +172,7 @@ int main(int argc, char **argv) {
         g_p[g_np].pid = spawn(i);
         g_p[g_np].started = 1;
         printf("start %s pid=%d\n", g_rc.svc[i].name, (int)g_p[g_np].pid);
+        log_event("start %s pid=%d class=%s", g_rc.svc[i].name, (int)g_p[g_np].pid, g_rc.svc[i].klass);
         g_np++;
     }
 
@@ -156,6 +185,7 @@ int main(int argc, char **argv) {
                 if (g_p[i].pid != p) continue;
                 const struct rc_service *s = &g_rc.svc[g_p[i].idx];
                 printf("exit %s pid=%d rc=%d\n", s->name, (int)p, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+                log_event("exit %s pid=%d rc=%d", s->name, (int)p, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
                 if (s->oneshot) { g_p[i].done = 1; g_p[i].pid = 0; break; }
                 // 非 oneshot：按退避重拉（200ms 起，最长 5s；真实 init 是 5s 固定）
                 g_p[i].restarts++;
@@ -164,6 +194,7 @@ int main(int argc, char **argv) {
                 g_p[i].next_ms = now_ms() + delay;
                 g_p[i].pid = 0;
                 printf("schedule %s in %dms (#%d)\n", s->name, delay, g_p[i].restarts);
+                log_event("schedule %s in %dms restart=%d", s->name, delay, g_p[i].restarts);
                 break;
             }
         }
@@ -173,8 +204,10 @@ int main(int argc, char **argv) {
                 g_p[i].next_ms = 0;
                 g_p[i].pid = spawn(g_p[i].idx);
                 printf("restart %s pid=%d (#%d)\n", g_rc.svc[g_p[i].idx].name, (int)g_p[i].pid, g_p[i].restarts);
+                log_event("restart %s pid=%d restart=%d", g_rc.svc[g_p[i].idx].name, (int)g_p[i].pid, g_p[i].restarts);
             }
         }
+        state_dump();
         if (g_run_seconds && (time(NULL) - t0) >= g_run_seconds) break;
         usleep(100 * 1000);
     }

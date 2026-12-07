@@ -110,6 +110,7 @@
 
 static void find_stub(void);
 static long loader_probe(const char *gpath);
+static long resolve_in_rootfs(const char *in, char *out);
 static int is_proc_self_exe(const char *p);
 long loader_preload(const char *gpath, char **gargv, char **genvp, int full);
 
@@ -2818,6 +2819,7 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     //   看起来"更糟了"，实际是因为终于被拦到了，只差这一支分派）。
     case SYS_lchown: case SYS_utimes: case SYS_mknod: {
         const char *lp = (const char *)r[0];
+        char rbuf[PATH_MAX];   // R230: 绝对符号链接解析结果（跟随类操作）
         if (!lp || lp[0] != '/') {
             // 相对路径（由内核按 cwd 解析）——**不能原样重发老式号**。
             // ★这里同样必须就地转发，不能 `break`：
@@ -2835,6 +2837,16 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             if (legacy_path_to_at(nr, -100, lp, a1, a2, &r[0], a3)) return;
             r[0] = (unsigned long long)raw6(nr, (long)lp, a1, a2, a3, a4, a5);
             return;
+        }
+        // ★绝对符号链接兜底（R230，2026-12-07）：rootfs 里的**绝对**链接
+        //   （/bin/cat -> /bin/busybox、/usr/bin/dotnet -> /usr/lib/dotnet/dotnet）
+        //   除非我们先按 guest 语义解析，否则内核会按**宿主根**去找目标 → ENOENT。
+        //   只对「跟随链接」的操作生效；lstat/readlink/lchown 这类必须看链接本身，跳过。
+        if (lp[0] == '/' && (nr == SYS_open || nr == SYS_stat || nr == SYS_access ||
+                             nr == SYS_truncate || nr == SYS_chmod || nr == SYS_chown ||
+                             nr == SYS_utime || nr == SYS_utimes)) {
+            // 解析结果放 rbuf（本 case 的栈帧），后续 make_rel 读的仍是它。
+            if (resolve_in_rootfs(lp, rbuf) == 0) lp = rbuf;
         }
         // ★ /proc/self/exe 必须在 dev_passthrough **之前**处理。
         //
@@ -3678,7 +3690,18 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
                 r[0] = (unsigned long long)rvb;
                 return;
             }
-            make_rel(buf, path);
+            // ★绝对符号链接兜底（R230）：对 *at 系列的**跟随类**操作先按 guest 语义解析。
+            //   rootfs 里的绝对链接（/bin/cat -> /bin/busybox）交给内核会按宿主根解析 → ENOENT。
+            //   NOFOLLOW 的调用（lstat/readlink 语义）必须看链接本身，不能解析。
+            const char *src = path;
+            char rbufA[PATH_MAX];
+            {
+                int follows = (nr == SYS_openat || nr == SYS_faccessat);
+                if (nr == SYS_newfstatat) follows = !((long)a3 & 0x100 /*AT_SYMLINK_NOFOLLOW*/);
+                if (nr == SYS_statx)      follows = !((long)a2 & 0x100 /*AT_SYMLINK_NOFOLLOW*/);
+                if (follows && resolve_in_rootfs(path, rbufA) == 0) src = rbufA;
+            }
+            make_rel(buf, src);
             long rv;
             switch (nr) {
             case SYS_openat:     rv = raw6(SYS_openat, g_rootfs_fd, (long)buf, (long)a2, (long)a3, (long)a4, (long)a5); break;

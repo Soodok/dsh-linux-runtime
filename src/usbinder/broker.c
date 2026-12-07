@@ -440,8 +440,9 @@ static void handle_check_service(int ci, const uint8_t *p, size_t n) {
 }
 
 // AIDL getService：返回 [status][flat_binder_object(HANDLE)]
-// servicemanager 自己的句柄：0 在 AIDL 里可能被当成 null，用一个专用号（dispatch 里当 0 处理）
-#define UB_SVCMGR_HANDLE 1000u
+// servicemanager 自己的句柄：binder 语义里 0 就是 context manager，直接用 0 与真实系统对齐。
+// （历史：早先误以为 0 会被当成 null 才用了 1000；listServices 分派修好后实测 0 完全可用。）
+#define UB_SVCMGR_HANDLE 0u
 
 // 设备 SDK：决定 getService 回复用哪套布局（14 = 32 字节，15+ = 52 字节）。
 // 不用环境变量：直接读 ro.build.version.sdk，跑在哪台设备就自适应。

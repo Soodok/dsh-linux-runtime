@@ -406,7 +406,10 @@ static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
     if (find_last_string16(p, n, name, sizeof(name)) >= 0) {
         // servicemanager 自己就是 "android.os.IServiceManager"（handle 0）：
         // Android 14 的 service 客户端会先取它再走 list/getService，不认这条就会认为 0 个服务。
-        if (strcmp(name, "android.os.IServiceManager") == 0) h = UB_SVCMGR_HANDLE;
+        if (strcmp(name, "android.os.IServiceManager") == 0) {
+            const char *ev = getenv("UB_SVCMGR_HANDLE");
+            h = ev ? (uint32_t)atoi(ev) : UB_SVCMGR_HANDLE;
+        }
         else for (int i = 0; i < g_n; i++)
             if (g_c[i].is_service && strcmp(g_c[i].name, name) == 0) { h = g_c[i].handle; break; }
         if (getenv("UB_TRACE_B")) fprintf(stderr, "  aidl getService %s -> %u\n", name, h);
@@ -571,7 +574,10 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                     if (!has_name && (tr.code == 4 || tr.code == 6)) { reply_list_services(ci); return 1; }
                 }
                 if (tr.code == 5) { handle_aidl_add_service(ci, parcel, plen); return 1; }
-                if (tr.code == 2 || tr.code == 4) { handle_aidl_get_service(ci, parcel, plen); return 1; }
+                if (tr.code == 2 || tr.code == 4) {
+                    if (getenv("UB_TRACE_B")) fprintf(stderr, "  [code=%u -> getService path]\n", tr.code);
+                    handle_aidl_get_service(ci, parcel, plen); return 1;
+                }
                 if (tr.code == 3) { handle_add_service(ci, parcel, plen, read_cap); return 1; }
                 if (tr.code == 1 || tr.code == 2)
                 { handle_get_service(ci, parcel, plen); return 1; }

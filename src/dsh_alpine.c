@@ -285,6 +285,8 @@ static void ensure_rootfs_fd(void);  // fwd decl
 static volatile long g_hits, g_execs;
 // [prof] 按 syscall 号分桶计数（仅用于性能分析，编译后在退出时打印）
 static volatile long g_nr_cnt[512];
+// R44：落到 default 分支（未写 case，直接透传）的 syscall 计数 —— 这才是「缺口」
+static volatile long g_pthru_nr[512];
 // 守卫命中统计：重入守卫把某个 syscall 直接判成 -EPERM 的次数。
 // 正常情况恒为 0 —— 一旦非 0，说明外层 seccomp 拦了我们重发的某个
 // syscall（历史上依次是 poll(7)、select(23)、fork(57)，都已在上面
@@ -2704,6 +2706,48 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             //   —— 实测容器内 `export PATH=...` 对子进程完全无效，ccache 永远不生效。
             static char **gve;
             gve = genvp;
+            // ★R44：把 trap 统计在**重执行点**打出来（自我重执行模式下不会走 fork/wait，
+            //   原来挂在等待路径上的输出永远不会触发）。DSH_TRAP_PROFILE=1 才输出。
+            if (trap_profile_on()) {
+                char tb[128];
+                long tot = 0;
+                for (int i = 0; i < 512; i++) tot += g_nr_cnt[i];
+                int tm = 0;
+                const char *tpfx = "[TRAPCNT] total=";
+                while (*tpfx) tb[tm++] = *tpfx++;
+                tm += utoa_(tb + tm, (unsigned long)tot);
+                tb[tm++] = 10;
+                raw6(SYS_write, 2, (long)tb, tm, 0, 0, 0);
+                for (int i = 0; i < 512; i++) {
+                    if (!g_nr_cnt[i]) continue;
+                    int nm = 0;
+                    nm += utoa_(tb + nm, (unsigned long)i);
+                    tb[nm++] = 32;
+                    nm += utoa_(tb + nm, (unsigned long)g_nr_cnt[i]);
+                    tb[nm++] = 10;
+                    raw6(SYS_write, 2, (long)tb, nm, 0, 0, 0);
+                }
+            }
+            if (trap_profile_on()) {
+                char pb[128];
+                long ptot = 0;
+                for (int i = 0; i < 512; i++) ptot += g_pthru_nr[i];
+                int pm = 0;
+                const char *ppfx = "[PASSTHRU] total=";
+                while (*ppfx) pb[pm++] = *ppfx++;
+                pm += utoa_(pb + pm, (unsigned long)ptot);
+                pb[pm++] = 10;
+                raw6(SYS_write, 2, (long)pb, pm, 0, 0, 0);
+                for (int i = 0; i < 512; i++) {
+                    if (!g_pthru_nr[i]) continue;
+                    int nm = 0;
+                    nm += utoa_(pb + nm, (unsigned long)i);
+                    pb[nm++] = 32;
+                    nm += utoa_(pb + nm, (unsigned long)g_pthru_nr[i]);
+                    pb[nm++] = 10;
+                    raw6(SYS_write, 2, (long)pb, nm, 0, 0, 0);
+                }
+            }
             long exr = raw6(SYS_execveat, self, (long)"", (long)fullargv, (long)gve, 0x1000, 0);
             // ★execveat 被外层 seccomp 拦时应退回 execve（v1.7.x）。
             //
@@ -3935,6 +3979,7 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         //
         //   这里透明转发：既然我们不知道该怎么处理，就不要妨碍它。
         //   代价是这类 syscall 不再受路径翻译保护，但比"功能直接报废"好得多。
+        if (nr >= 0 && nr < 512) g_pthru_nr[nr]++;
         r[0] = (unsigned long long)raw6(nr, a0, a1, a2, a3, a4, a5);
         return;
     }

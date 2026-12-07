@@ -238,6 +238,8 @@ static uint8_t *build_txn(uint32_t cmd, const struct binder_transaction_data *in
     if (!b) return NULL;
     memcpy(b, &cmd, 4);
     struct binder_transaction_data tr = *in;
+    // 真机 servicemanager 的 BR_REPLY 里 sender_euid=1000（system），照抄避免客户端做权限判断时误判
+    tr.sender_euid = 1000;
     tr.data_size = (binder_size_t)plen;
     tr.data.ptr.buffer = (binder_uintptr_t)(4 + sizeof(struct binder_transaction_data));
     tr.offsets_size = (binder_size_t)osz;
@@ -343,6 +345,25 @@ static void reply_list_services(int ci) {
 }
 
 // 在 parcel 里找最后一个可打印的 String16，返回其偏移（-1 = 没找到）
+// 数一下 parcel 里有几个合法的可打印 String16（用来区分「只有接口描述符」与「描述符 + 参数」）
+static int count_string16(const uint8_t *p, size_t n) {
+    int cnt = 0;
+    for (size_t i = 0; i + 4 <= n; i += 4) {
+        uint32_t len;
+        memcpy(&len, p + i, 4);
+        if (len < 1 || len > 64) continue;
+        size_t need = 4 + ((size_t)len + 1) * 2;
+        if (i + need > n) continue;
+        int ok = 1;
+        for (uint32_t k = 0; k < len; k++) {
+            unsigned ch = (unsigned)(p[i + 4 + k * 2] | (p[i + 5 + k * 2] << 8));
+            if (ch < 32 || ch > 126) { ok = 0; break; }
+        }
+        if (ok) cnt++;
+    }
+    return cnt;
+}
+
 static int find_last_string16(const uint8_t *p, size_t n, char *out, size_t cap) {
     int last = -1;
     for (size_t i = 0; i + 4 <= n; i += 4) {
@@ -569,9 +590,12 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                 // shape-based dispatch：不同 Android 版本给 listServices 的代码不同（14=4，16=6），
                 // 但「空参数」这一形态是稳定的：空参数 = listServices，带名字 = get/check/add。
                 {
-                    char nm[64];
-                    int has_name = find_last_string16(parcel, plen, nm, sizeof(nm)) >= 0;
-                    if (!has_name && (tr.code == 4 || tr.code == 6)) { reply_list_services(ci); return 1; }
+                    // listServices 的 parcel 只有接口描述符（1 个 String16）；getService 是描述符 + 服务名（2 个）。
+                    // 早先按「有没有 String16」判断是错的：描述符本身也是可打印 String16。
+                    if ((tr.code == 4 || tr.code == 6) && count_string16(parcel, plen) <= 1) {
+                        reply_list_services(ci);
+                        return 1;
+                    }
                 }
                 if (tr.code == 5) { handle_aidl_add_service(ci, parcel, plen); return 1; }
                 if (tr.code == 2 || tr.code == 4) {

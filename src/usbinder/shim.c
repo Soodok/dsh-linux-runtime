@@ -316,6 +316,24 @@ static size_t fixup_read_buf(uint8_t *buf, size_t len) {
     if (off_ok) { tr.data.ptr.offsets = (binder_uintptr_t)(buf + q); changed = 1; }
     if (changed) memcpy(buf + 4, &tr, sizeof(tr));
 
+    {
+        char tb[128];
+        int tn = snprintf(tb, sizeof(tb), "code=%u flags=0x%x pid=%d euid=%u dsize=%llu osize=%llu",
+                          tr.code, tr.flags, tr.sender_pid, tr.sender_euid,
+                          (unsigned long long)tr.data_size, (unsigned long long)tr.offsets_size);
+        if (tn > 0) shim_trace("TR_OURS ", tb);
+    }
+    if (data_ok) {
+        char hb[400]; size_t hn = 0;
+        size_t m = tr.data_size < 96 ? (size_t)tr.data_size : 96;
+        for (size_t k = 0; k < m && hn < 380; k++) {
+            static const char *hx = "0123456789abcdef";
+            const uint8_t *pp = buf + p;
+            hb[hn++] = hx[pp[k] >> 4]; hb[hn++] = hx[pp[k] & 15]; hb[hn++] = ' ';
+        }
+        hb[hn] = 0;
+        shim_trace("PARCEL_OURS ", hb);
+    }
     // fd 对象：handle 字段换成本进程收到的真实 fd 号（内核等价于 binder 驱动的 fd 翻译）
     int next = 0;
     if (data_ok && off_ok) {
@@ -490,6 +508,13 @@ int ioctl(int fd, int req, ...) {
                         h3[k3++] = hx[pp[k] >> 4]; h3[k3++] = hx[pp[k] & 15]; h3[k3++] = ' ';
                     }
                     h3[k3] = 0;
+                    {
+                        char tb[128];
+                        int tn = snprintf(tb, sizeof(tb), "code=%u flags=0x%x pid=%d euid=%u dsize=%llu osize=%llu",
+                                          t2.code, t2.flags, t2.sender_pid, t2.sender_euid,
+                                          (unsigned long long)t2.data_size, (unsigned long long)t2.offsets_size);
+                        if (tn > 0) shim_trace("TR_REAL ", tb);
+                    }
                     shim_trace("PARCEL_REAL ", h3);
                     if (t2.offsets_size) {
                         const uint32_t *oo = (const uint32_t *)(uintptr_t)t2.data.ptr.offsets;

@@ -505,6 +505,28 @@ static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
     send_br_reply_ex(g_c[ci].fd, parcel, off, offs, ocount);
 }
 
+// 同名服务已存在 → 拒绝重复注册（对应真实 servicemanager 的 EEXIST 语义）
+static int ub_name_taken(int ci, const char *name) {
+    for (int i = 0; i < g_n; i++) {
+        if (i == ci) continue;
+        if (g_c[i].is_service && strcmp(g_c[i].name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static void reply_status(int fd, int32_t st) {
+    uint8_t buf[4 + sizeof(struct binder_transaction_data) + 4];
+    uint32_t cmd = BR_REPLY;
+    memcpy(buf, &cmd, 4);
+    struct binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.data_size = 4;
+    tr.data.ptr.buffer = 4 + sizeof(tr);
+    memcpy(buf + 4, &tr, sizeof(tr));
+    memcpy(buf + 4 + sizeof(tr), &st, 4);
+    reply_read(fd, buf, (uint32_t)(4 + sizeof(tr) + 4));
+}
+
 static void handle_add_service(int ci, const uint8_t *parcel, size_t plen, uint32_t read_cap) {
     char name[64];
     if (!get_name_from_parcel(parcel, plen, name, sizeof(name))) {
@@ -517,7 +539,12 @@ static void handle_add_service(int ci, const uint8_t *parcel, size_t plen, uint3
         }
         if (getenv("UB_TRACE_B")) fprintf(stderr, "  addService: fallback last-string16 -> %s\n", name);
     }
-    if (g_c[ci].is_service) { reply_read(g_c[ci].fd, NULL, 0); return; }
+    if (g_c[ci].is_service) { reply_status(g_c[ci].fd, -17 /* EEXIST */); return; }
+    if (ub_name_taken(ci, name)) {
+        fprintf(stderr, "addService %s -> EEXIST (already registered)\n", name);
+        reply_status(g_c[ci].fd, -17 /* EEXIST */);
+        return;
+    }
     g_c[ci].is_service = 1;
     g_c[ci].handle = g_next_handle++;
     strncpy(g_c[ci].name, name, sizeof(g_c[ci].name) - 1);

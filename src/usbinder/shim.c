@@ -112,11 +112,17 @@ static const char *pm_maybe_rewrite(const char *path, int flags, int *reject) {
     return buf;
 }
 
-static int ub_attr_fd(const char *path);   // 定义在后部
+static int ub_attr_fd(const char *path);      // 定义在后部
+static int ub_status_fd(const char *path);    // 定义在后部
+static int ub_mounts_fd(const char *path);    // 定义在后部
 
 static int hook_open(const char *path, int flags, mode_t mode) {
     int afd = ub_attr_fd(path);
     if (afd >= 0) return afd;
+    int sfd = ub_status_fd(path);
+    if (sfd >= 0) return sfd;
+    int mfd = ub_mounts_fd(path);
+    if (mfd >= 0) return mfd;
     int reject = 0;
     const char *rp = pm_maybe_rewrite(path, flags, &reject);
     if (reject) { errno = EROFS; return -1; }
@@ -160,6 +166,61 @@ static int ub_attr_fd(const char *path) {
     if (fd < 0) return -1;
     size_t n = strlen(lab);
     if (syscall(SYS_write, fd, lab, n) != (long)n) { syscall(SYS_close, fd); return -1; }
+    syscall(SYS_lseek, fd, 0, SEEK_SET);
+    return fd;
+}
+
+// /proc/self/status 合成：以真实内容为底，仅改写 Uid:/Gid: 行（其余字段保持真实，
+// 避免凭空造 Cap/Seccomp 之类字段把真实二进制搞坏）。
+static int ub_status_fd(const char *path) {
+    const char *v = getenv("UB_FAKE_UID");
+    if (!v || !v[0]) return -1;
+    if (strcmp(path, "/proc/self/status") != 0 && strcmp(path, "/proc/thread-self/status") != 0)
+        return -1;
+    int real = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0);
+    if (real < 0) return -1;
+    static __thread char buf[8192];
+    long n = syscall(SYS_read, real, buf, sizeof(buf) - 1);
+    syscall(SYS_close, real);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    int fake = atoi(v);
+    // 重写 Uid/Gid 四列
+    char *lines[] = { "Uid:", "Gid:" };
+    for (int li = 0; li < 2; li++) {
+        char *q = strstr(buf, lines[li]);
+        if (!q) continue;
+        char *eol = strchr(q, '\n');
+        if (!eol) continue;
+        char tmp[128];
+        int m = snprintf(tmp, sizeof(tmp), "%s\t%d\t%d\t%d\t%d\n", lines[li], fake, fake, fake, fake);
+        memmove(q + m, eol + 1, strlen(eol + 1) + 1);
+        memcpy(q, tmp, (size_t)m);
+    }
+    int fd = (int)syscall(SYS_memfd_create, "status", 0);
+    if (fd < 0) return -1;
+    size_t len = strlen(buf);
+    if (syscall(SYS_write, fd, buf, len) != (long)len) { syscall(SYS_close, fd); return -1; }
+    syscall(SYS_lseek, fd, 0, SEEK_SET);
+    return fd;
+}
+
+// /proc/mounts 合成：UB_FAKE_MOUNTS=1 时给一个最小挂载表，避免暴露宿主真实挂载。
+// 默认透传（真实二进制可能按挂载表判断文件系统类型）。
+static int ub_mounts_fd(const char *path) {
+    if (!getenv("UB_FAKE_MOUNTS")) return -1;
+    if (strcmp(path, "/proc/mounts") != 0 && strcmp(path, "/proc/self/mounts") != 0)
+        return -1;
+    static const char table[] =
+        "rootfs / rootfs ro 0 0\n"
+        "tmpfs /dev tmpfs rw,nosuid 0 0\n"
+        "proc /proc proc ro,relatime 0 0\n"
+        "sysfs /sys sysfs ro,relatime 0 0\n"
+        "tmpfs /data tmpfs rw,nosuid 0 0\n";
+    int fd = (int)syscall(SYS_memfd_create, "mounts", 0);
+    if (fd < 0) return -1;
+    size_t len = sizeof(table) - 1;
+    if (syscall(SYS_write, fd, table, len) != (long)len) { syscall(SYS_close, fd); return -1; }
     syscall(SYS_lseek, fd, 0, SEEK_SET);
     return fd;
 }

@@ -44,8 +44,30 @@
 #include <linux/elf.h>
 #include <linux/android/binder.h>
 #include <asm/ptrace.h>
+#if defined(__x86_64__)
+#include <sys/user.h>
+#endif
 #include "usbinder.h"
 
+#if defined(__x86_64__)
+// x86_64 syscall 号（与 arm64 完全不同，必须分开）
+#define NR_OPENAT      257
+#define NR_CLOSE       3
+#define NR_IOCTL       16
+#define NR_MMAP        9
+#define NR_CLONE       56
+#define NR_CLONE3      435
+#define NR_PIDFD_OPEN  434
+#define NR_PIDFD_GETFD 438
+
+// x86_64 没有 struct user_pt_regs：用 PTRACE_GETREGS 的 user_regs_struct，
+// 再映射成与 arm64 同形的数组（regs[8]=syscall 号，regs[0]=返回值，regs[1..5]=参数，sp）。
+struct user_pt_regs {
+    uint64_t regs[31];
+    uint64_t sp;
+    uint64_t pc;
+};
+#else
 // arm64 syscall 号（generic 表）
 #define NR_OPENAT      56
 #define NR_CLOSE       57
@@ -55,6 +77,7 @@
 #define NR_CLONE3      435
 #define NR_PIDFD_OPEN  434
 #define NR_PIDFD_GETFD 438
+#endif
 
 #define TRACE_SYSCALL_STOP (SIGTRAP | 0x80)
 #define RW_MAX 16384
@@ -232,7 +255,10 @@ static size_t fix_reply(uint8_t *buf, size_t len, uint64_t rbase) {
 // ---- 一次 BWR：从被跟踪进程读 bwr，转发，结果写回。返回 ioctl 的返回值（0 或 -errno）----
 static long do_bwr(int sock, uint64_t bwr_addr) {
     struct binder_write_read bwr;
-    if (!rd(bwr_addr, &bwr, sizeof(bwr))) return -EFAULT;
+    if (!rd(bwr_addr, &bwr, sizeof(bwr))) {
+        if (trace_on()) fprintf(stderr, "[sysrv] rd(bwr) failed addr=%llx\n", (unsigned long long)bwr_addr);
+        return -EFAULT;
+    }
 
     // 纯读（线程池 looper 在等工作）：用 type=3 向 broker 要一次「非阻塞读」——
     // 有排队帧就取回来（反向回调靠这条路径才送得到），没有就立刻回空。
@@ -268,13 +294,19 @@ static long do_bwr(int sock, uint64_t bwr_addr) {
 
     static uint8_t wbuf[RW_MAX], frame[RW_MAX];
     static uint8_t tmp[RW_MAX];
-    if (bwr.write_size > RW_MAX) return -EINVAL;
+    if (bwr.write_size > RW_MAX) {
+        if (trace_on()) fprintf(stderr, "[sysrv] bwr too large: %llu\n", (unsigned long long)bwr.write_size);
+        return -EINVAL;
+    }
     if (!rd(bwr.write_buffer, wbuf, bwr.write_size)) return -EFAULT;
 
     size_t flen = 0;
     int tfds[UB_MAXFD], ntf = 0;
-    if (bwr.write_size && xlate_write(wbuf, bwr.write_size, frame, sizeof(frame), &flen, tfds, &ntf) < 0)
+    if (bwr.write_size && xlate_write(wbuf, bwr.write_size, frame, sizeof(frame), &flen, tfds, &ntf) < 0) {
+        if (trace_on()) fprintf(stderr, "[sysrv] xlate_write failed wsize=%llu first=%02x%02x\n",
+                                (unsigned long long)bwr.write_size, wbuf[0], wbuf[1]);
         return -EINVAL;
+    }
 
     // parcel 里的 fd 是被跟踪进程的 fd 号：复制到本进程再随帧头发出
     int lfds[UB_MAXFD], nl = 0;
@@ -422,6 +454,37 @@ static void on_exit(struct tst *t, struct user_pt_regs *r, int *modified) {
     }
 }
 
+#if defined(__x86_64__)
+// x86_64 的寄存器语义和 arm64 不同：
+//   arm64  regs[0]=x0，既是第一个参数、也是返回值；参数依次 regs[0..5]
+//   x86_64 参数在 rdi,rsi,rdx,r10,r8,r9；返回值在 rax
+// 所以按「入口/出口」区分 regs[0]：入口取 rdi（arg0），出口取 rax（返回值）。
+static int g_phase = 0;   // 0 = 入口，1 = 出口
+
+static int get_regs(pid_t tid, struct user_pt_regs *r) {
+    struct user_regs_struct x;
+    if (ptrace(PTRACE_GETREGS, tid, NULL, &x) < 0) return -1;
+    memset(r, 0, sizeof(*r));
+    r->regs[8] = x.orig_rax;                                   // syscall 号
+    r->regs[0] = (g_phase == 0) ? x.rdi : x.rax;               // arg0 / 返回值
+    r->regs[1] = x.rsi; r->regs[2] = x.rdx; r->regs[3] = x.r10;
+    r->regs[4] = x.r8;  r->regs[5] = x.r9;
+    r->sp = x.rsp;
+    r->pc = x.rip;
+    return 0;
+}
+static int set_regs(pid_t tid, struct user_pt_regs *r) {
+    struct user_regs_struct x;
+    if (ptrace(PTRACE_GETREGS, tid, NULL, &x) < 0) return -1;
+    x.orig_rax = r->regs[8];
+    if (g_phase == 0) x.rdi = r->regs[0];
+    else x.rax = r->regs[0];
+    x.rsi = r->regs[1]; x.rdx = r->regs[2]; x.r10 = r->regs[3];
+    x.r8 = r->regs[4];  x.r9 = r->regs[5];
+    x.rsp = r->sp;
+    return ptrace(PTRACE_SETREGS, tid, NULL, &x);
+}
+#else
 static int get_regs(pid_t tid, struct user_pt_regs *r) {
     struct iovec iov = { r, sizeof(*r) };
     return ptrace(PTRACE_GETREGSET, tid, (void *)NT_PRSTATUS, &iov);
@@ -430,6 +493,7 @@ static int set_regs(pid_t tid, struct user_pt_regs *r) {
     struct iovec iov = { r, sizeof(*r) };
     return ptrace(PTRACE_SETREGSET, tid, (void *)NT_PRSTATUS, &iov);
 }
+#endif
 
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s prog [args...]\n", argv[0]); return 2; }
@@ -497,6 +561,9 @@ int main(int argc, char **argv) {
         }
 
         struct user_pt_regs regs;
+#if defined(__x86_64__)
+        g_phase = ts->in_sys ? 1 : 0;   // in_sys==1 表示下一条是出口
+#endif
         if (get_regs(t, &regs) < 0) { perror("GETREGSET"); break; }
         int modified = 0;
         if (!ts->in_sys) {

@@ -41,6 +41,12 @@ chk "service list shows drmserver" "drm.drmManager" "$out"
 # 判据 3：不存在的服务要报 not found（check 的 nullable-binder 语义）
 out=$(LD_PRELOAD=./libbinder_shim.so timeout 8 /system/bin/service check no.such.service 2>&1)
 chk "missing service is not found" "Service no.such.service: not found" "$out"
+# 判据 3b：ptrace 追踪器下，真实客户端（不设 LD_PRELOAD）也走我们的 broker
+if [ -x ./syscall_server ]; then
+    out=$(timeout 20 ./syscall_server /system/bin/service list 2>/dev/null)
+    chk "tracer list is ours (no preload)" "Found 1 services" "$out"
+    chk "tracer list shows drmserver" "drm.drmManager" "$out"
+fi
 # 判据 4：杀进程后注册被清理（真实系统里该服务仍在 → 这条能区分）
 pkill -x drmserver
 sleep 1

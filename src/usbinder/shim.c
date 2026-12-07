@@ -103,6 +103,9 @@ static void shim_trace(const char *msg, const char *detail) {
 
 // M2 文件视图：把 guest 路径重写成我们的树；表里标只读的拒绝写（EROFS）
 static const char *pm_maybe_rewrite(const char *path, int flags, int *reject) {
+    // guest 视图是**显式开关**：ART/zygote 这类需要真实系统库的进程不能被重写，
+    // 否则 /apex/com.android.art/... 会被指到 guest 树里不存在的路径（实测直接 abort）。
+    if (!getenv("UB_PATHMAP")) return path;
     static __thread char buf[512];
     *reject = 0;
     if (!path || path[0] != '/') return path;

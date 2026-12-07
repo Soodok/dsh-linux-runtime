@@ -9,6 +9,9 @@
 //
 // 注意：跨进程不能用裸指针，parcel 一律内联在本帧里（见 README）。
 #include "usbinder.h"
+
+// bionic 的私有符号，NDK 头里不声明；设备上可用
+extern int __system_property_get(const char *name, char *value);
 #include <linux/android/binder.h>
 #include <poll.h>
 #include <signal.h>
@@ -421,6 +424,17 @@ static void handle_aidl_add_service(int ci, const uint8_t *p, size_t n) {
 // servicemanager 自己的句柄：0 在 AIDL 里可能被当成 null，用一个专用号（dispatch 里当 0 处理）
 #define UB_SVCMGR_HANDLE 1000u
 
+// 设备 SDK：决定 getService 回复用哪套布局（14 = 32 字节，15+ = 52 字节）。
+// 不用环境变量：直接读 ro.build.version.sdk，跑在哪台设备就自适应。
+static int g_dev_sdk = 0;
+static void detect_sdk(void) {
+    const char *ev = getenv("UB_GETSVC_LAYOUT");
+    if (ev && strcmp(ev, "14") == 0) { g_dev_sdk = 34; return; }
+    if (ev && strcmp(ev, "16") == 0) { g_dev_sdk = 36; return; }
+    char v[32] = {0};
+    if (__system_property_get("ro.build.version.sdk", v) > 0) g_dev_sdk = atoi(v);
+}
+
 static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
     char name[64];
     uint32_t h = 0xffffffffu;
@@ -435,7 +449,7 @@ static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
             if (g_c[i].is_service && strcmp(g_c[i].name, name) == 0) { h = g_c[i].handle; break; }
         if (getenv("UB_TRACE_B")) fprintf(stderr, "  aidl getService %s -> %u\n", name, h);
     }
-    if (h != 0xffffffffu && getenv("UB_GETSVC_LAYOUT") && strcmp(getenv("UB_GETSVC_LAYOUT"), "14") == 0) {
+    if (h != 0xffffffffu && g_dev_sdk > 0 && g_dev_sdk <= 34) {
         // Android 14 实测布局：status(0) + flat_binder_object(type,flags,handle,pad,cookie)，offsets=[4]
         // 逐字节照抄 Android 14 实测回复：status + object + 末尾 0x0c，offsets(u64)=4
         uint8_t m2[32]; memset(m2, 0, sizeof(m2));
@@ -845,6 +859,7 @@ static void serve_conn(int ci) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    detect_sdk();
     unlink(ub_sock_path());
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0) { perror("socket"); return 1; }

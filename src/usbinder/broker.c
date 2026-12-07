@@ -397,13 +397,32 @@ static void handle_aidl_add_service(int ci, const uint8_t *p, size_t n) {
 }
 
 // AIDL getService：返回 [status][flat_binder_object(HANDLE)]
+// servicemanager 自己的句柄：0 在 AIDL 里可能被当成 null，用一个专用号（dispatch 里当 0 处理）
+#define UB_SVCMGR_HANDLE 1000u
+
 static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
     char name[64];
     uint32_t h = 0xffffffffu;
     if (find_last_string16(p, n, name, sizeof(name)) >= 0) {
-        for (int i = 0; i < g_n; i++)
+        // servicemanager 自己就是 "android.os.IServiceManager"（handle 0）：
+        // Android 14 的 service 客户端会先取它再走 list/getService，不认这条就会认为 0 个服务。
+        if (strcmp(name, "android.os.IServiceManager") == 0) h = UB_SVCMGR_HANDLE;
+        else for (int i = 0; i < g_n; i++)
             if (g_c[i].is_service && strcmp(g_c[i].name, name) == 0) { h = g_c[i].handle; break; }
         if (getenv("UB_TRACE_B")) fprintf(stderr, "  aidl getService %s -> %u\n", name, h);
+    }
+    if (h != 0xffffffffu && getenv("UB_GETSVC_LAYOUT") && strcmp(getenv("UB_GETSVC_LAYOUT"), "14") == 0) {
+        // Android 14 实测布局：status(0) + flat_binder_object(type,flags,handle,pad,cookie)，offsets=[4]
+        // 逐字节照抄 Android 14 实测回复：status + object + 末尾 0x0c，offsets(u64)=4
+        uint8_t m2[32]; memset(m2, 0, sizeof(m2));
+        int32_t st2 = 0; memcpy(m2 + 0, &st2, 4);
+        uint32_t ty2 = 0x73682a85u; memcpy(m2 + 4, &ty2, 4);
+        uint32_t fl2 = 0x13; memcpy(m2 + 8, &fl2, 4);
+        memcpy(m2 + 12, &h, 4);
+        int32_t tail2 = 0x0c; memcpy(m2 + 28, &tail2, 4);
+        uint32_t mo2[2] = { 4, 0 };
+        send_br_reply_ex(g_c[ci].fd, m2, sizeof(m2), mo2, 2);
+        return;
     }
     if (h != 0xffffffffu) {   // 默认走真机同款 52 字节布局（env 开关已不需要）
         // 逐字照抄真机 servicemanager 的 52 字节回复（只把 handle 换掉），用于验证布局假设
@@ -450,7 +469,16 @@ static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
 
 static void handle_add_service(int ci, const uint8_t *parcel, size_t plen, uint32_t read_cap) {
     char name[64];
-    if (!get_name_from_parcel(parcel, plen, name, sizeof(name))) { reply_read(g_c[ci].fd, NULL, 0); return; }
+    if (!get_name_from_parcel(parcel, plen, name, sizeof(name))) {
+        // 新版 libbinder 的 ADD_SERVICE 不是「开头就是 String16 name」，而是先写接口描述符；
+        // 名称是 parcel 里最后一个可打印 String16（实测 drmserver 220 字节事务走这条）。
+        if (find_last_string16(parcel, plen, name, sizeof(name)) < 0) {
+            if (getenv("UB_DUMP")) dump_hex("ADDSVC-PARCEL", parcel, plen < 96 ? plen : 96);
+            fprintf(stderr, "addService: name parse failed (plen=%zu)\n", plen);
+            reply_read(g_c[ci].fd, NULL, 0); return;
+        }
+        if (getenv("UB_TRACE_B")) fprintf(stderr, "  addService: fallback last-string16 -> %s\n", name);
+    }
     if (g_c[ci].is_service) { reply_read(g_c[ci].fd, NULL, 0); return; }
     g_c[ci].is_service = 1;
     g_c[ci].handle = g_next_handle++;
@@ -521,7 +549,7 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             }
             off += plen + osz;   // 命令流里 parcel 后面紧跟 offsets 表
 
-            if (tr.target.handle == 0) {
+            if (tr.target.handle == 0 || tr.target.handle == UB_SVCMGR_HANDLE) {
                 // 0x5f504e47 / 6 都按 listServices 处理：实测真机 service 二进制的
                 // listServices 代码不是 4（4 是 getService，逐个查名字用）。
                 if (tr.code == B_PING) {
@@ -534,6 +562,13 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                     size_t n = put_string16(buf, "android.os.IServiceManager");
                     send_br_reply(g_c[ci].fd, buf, n);
                     return 1;
+                }
+                // shape-based dispatch：不同 Android 版本给 listServices 的代码不同（14=4，16=6），
+                // 但「空参数」这一形态是稳定的：空参数 = listServices，带名字 = get/check/add。
+                {
+                    char nm[64];
+                    int has_name = find_last_string16(parcel, plen, nm, sizeof(nm)) >= 0;
+                    if (!has_name && (tr.code == 4 || tr.code == 6)) { reply_list_services(ci); return 1; }
                 }
                 if (tr.code == 5) { handle_aidl_add_service(ci, parcel, plen); return 1; }
                 if (tr.code == 2 || tr.code == 4) { handle_aidl_get_service(ci, parcel, plen); return 1; }

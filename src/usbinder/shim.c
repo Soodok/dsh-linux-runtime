@@ -258,6 +258,47 @@ static void drop_in_fds(void) {
 // 真实内核里 parcel 与 offsets 不在命令流里（在 mmap 区），libbinder 只解析 read_consumed 之内的命令。
 // 所以带数据的 BR_REPLY/BR_TRANSACTION 只能报告 [cmd][tr] 这一段；否则 libbinder 会把 parcel 字节
 // 当成下一条命令读，实测读到 0 → "BAD COMMAND 0" → getAndExecuteCommand 中止（ndk_server 的 SIGABRT）。
+// 透传模式下把真实内核给的 parcel 落盘：用来照抄 servicemanager 的真实回复布局
+static void dump_pass_parcel(const uint8_t *buf, size_t len) {
+    if (!getenv("UB_DUMP_PASS")) return;
+    if (len < 4 + sizeof(struct binder_transaction_data)) return;
+    uint32_t cmd;
+    memcpy(&cmd, buf, 4);
+    if (cmd != BR_REPLY && cmd != BR_TRANSACTION) return;
+    struct binder_transaction_data tr;
+    memcpy(&tr, buf + 4, sizeof(tr));
+    if (!tr.data_size || !tr.data.ptr.buffer) return;
+    // 透传模式是真实内核：ptr.buffer 是 mmap 区里的真实指针
+    long fd = syscall(SYS_openat, -100, "/data/local/tmp/ubin_pass_parcel.log",
+                      O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    char hdr[96];
+    int n = 0;
+    const char *pre = "PARCEL size=";
+    while (*pre) hdr[n++] = *pre++;
+    unsigned long sz = (unsigned long)tr.data_size;
+    char t[24]; int k = 0;
+    if (!sz) t[k++] = '0';
+    while (sz) { t[k++] = (char)('0' + sz % 10); sz /= 10; }
+    while (k) hdr[n++] = t[--k];
+    hdr[n++] = '\n';
+    syscall(SYS_write, fd, hdr, n);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)tr.data.ptr.buffer;
+    char line[160];
+    for (size_t i = 0; i < tr.data_size; i += 16) {
+        int m = 0;
+        for (size_t j = i; j < i + 16 && j < tr.data_size; j++) {
+            const char *hx = "0123456789abcdef";
+            line[m++] = hx[p[j] >> 4];
+            line[m++] = hx[p[j] & 15];
+            line[m++] = ' ';
+        }
+        line[m++] = '\n';
+        syscall(SYS_write, fd, line, m);
+    }
+    syscall(SYS_close, fd);
+}
+
 static size_t fixup_read_buf(uint8_t *buf, size_t len) {
     if (len < 4 + sizeof(struct binder_transaction_data)) return len;
     uint32_t cmd;
@@ -343,6 +384,7 @@ static int binder_roundtrip(int fd, struct binder_write_read *bwr) {
         // 否则会写穿客户端的 NULL/短缓冲（实测把 AIBinder 打崩成 -129）。
         if (bwr->read_size >= oh.read_size && bwr->read_buffer) {
             if (ub_read_all(fd, (void *)bwr->read_buffer, oh.read_size) < 0) { drop_in_fds(); return -1; }
+            dump_pass_parcel((uint8_t *)bwr->read_buffer, oh.read_size);
             bwr->read_consumed = fixup_read_buf((uint8_t *)bwr->read_buffer, oh.read_size);
             if (getenv("UB_TRACE")) {
                 char hex[120]; size_t hn = 0;

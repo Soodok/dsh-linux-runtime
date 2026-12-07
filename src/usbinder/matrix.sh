@@ -1,0 +1,48 @@
+#!/system/bin/sh
+# 真实服务矩阵（M1）：drmserver 注册 → 真实客户端可见 → 杀进程后注册清理
+# 用法：sh matrix.sh [negative]
+#   negative：**故意不加载 shim**，走真实系统 servicemanager，用来证明判据能转红
+cd /data/local/tmp/usbinder || exit 1
+export USBINDER_SOCK=/data/local/tmp/usbinder/usbinder.sock
+mode="${1:-}"
+pass=0; fail=0
+chk() {
+    case "$3" in
+        *"$2"*) echo "PASS $1"; pass=$((pass+1));;
+        *) echo "FAIL $1 (got: $3)"; fail=$((fail+1));;
+    esac
+}
+cleanup() {
+    pkill -x broker; pkill -x drmserver
+    i=0
+    while pgrep -x broker >/dev/null 2>&1 && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done
+    rm -f usbinder.sock
+}
+cleanup
+if [ "$mode" = "negative" ]; then
+    # 负对照：不加载 shim，客户端会直接问真实系统 servicemanager（那里有 287 个服务）
+    out=$(timeout 8 /system/bin/service list 2>&1)
+    chk "negative: real system has many services (so our 1-service list is discriminating)" "Found 2" "$out"
+    echo "pass=$pass fail=$fail"
+    [ $fail -eq 0 ] && echo NEGATIVE_CONTROL_OK || echo NEGATIVE_CONTROL_BAD
+    exit 0
+fi
+
+./broker </dev/null >broker_matrix.log 2>&1 &
+sleep 1
+LD_PRELOAD=./libbinder_shim.so /system/bin/drmserver </dev/null >/dev/null 2>&1 &
+sleep 2
+# 判据 1：broker 自己的日志（唯一证据，真实系统不会有这行）
+chk "drmserver registered (broker log)" "addService drm.drmManager -> handle 1" "$(cat broker_matrix.log)"
+# 判据 2：真实客户端看到的是**我们这一个**服务（不是真实系统的 287 个）
+out=$(LD_PRELOAD=./libbinder_shim.so timeout 8 /system/bin/service list 2>&1)
+chk "service list is ours (exactly 1)" "Found 1 services" "$out"
+chk "service list shows drmserver" "drm.drmManager" "$out"
+# 判据 3：杀进程后注册被清理（真实系统里该服务仍在 → 这条能区分）
+pkill -x drmserver
+sleep 1
+out=$(LD_PRELOAD=./libbinder_shim.so timeout 8 /system/bin/service check drm.drmManager 2>&1)
+chk "registration dropped after crash" "Service drm.drmManager: not found" "$out"
+cleanup
+echo "pass=$pass fail=$fail"
+[ $fail -eq 0 ] && echo MATRIX_PASS || echo MATRIX_FAIL

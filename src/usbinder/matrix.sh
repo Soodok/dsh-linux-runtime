@@ -19,6 +19,20 @@ cleanup() {
     rm -f usbinder.sock
 }
 cleanup
+if [ "$mode" = "demo" ]; then
+    # 演示/录屏用：把每一步命令也打出来，方便对着看
+    set -x
+    ./broker </dev/null >/dev/null 2>&1 &
+    sleep 1
+    LD_PRELOAD=./libbinder_shim.so /system/bin/drmserver </dev/null >/dev/null 2>&1 &
+    sleep 2
+    LD_PRELOAD=./libbinder_shim.so /system/bin/service list
+    LD_PRELOAD=./libbinder_shim.so /system/bin/service check drm.drmManager
+    set +x
+    cleanup
+    exit 0
+fi
+
 if [ "$mode" = "negative" ]; then
     # 负对照：不加载 shim，客户端会直接问真实系统 servicemanager（那里有 287 个服务）
     out=$(timeout 8 /system/bin/service list 2>&1)

@@ -10,6 +10,10 @@
 // 注意：跨进程不能用裸指针，parcel 一律内联在本帧里（见 README）。
 #include "usbinder.h"
 
+// 内置伪服务：activity。M7 实验用——真实 AMS 会把我们的进程当野进程打死，
+// 所以让 getService("activity") 返回一个只回成功的桩，先把 ActivityThread 稳住。
+#define UB_FAKE_ACTIVITY_HANDLE 900u
+
 // bionic 的私有符号，NDK 头里不声明；设备上可用
 extern int __system_property_get(const char *name, char *value);
 #include <linux/android/binder.h>
@@ -468,6 +472,7 @@ static void handle_aidl_get_service(int ci, const uint8_t *p, size_t n) {
         }
         else for (int i = 0; i < g_n; i++)
             if (g_c[i].is_service && strcmp(g_c[i].name, name) == 0) { h = g_c[i].handle; break; }
+        if (h == 0xffffffffu && strcmp(name, "activity") == 0) h = UB_FAKE_ACTIVITY_HANDLE;
         if (getenv("UB_TRACE_B")) fprintf(stderr, "  aidl getService %s -> %u\n", name, h);
     }
     if (h != 0xffffffffu && g_dev_sdk > 0 && g_dev_sdk <= 34) {
@@ -593,6 +598,7 @@ static void handle_get_service(int ci, const uint8_t *parcel, size_t plen) {
     if (get_name_from_parcel(parcel, plen, name, sizeof(name))) {
         for (int i = 0; i < g_n; i++)
             if (g_c[i].is_service && strcmp(g_c[i].name, name) == 0) { h = g_c[i].handle; break; }
+        if (h == 0xffffffffu && strcmp(name, "activity") == 0) h = UB_FAKE_ACTIVITY_HANDLE;
         fprintf(stderr, "getService %s -> %u\n", name, h);
     }
     uint8_t rbuf[4 + sizeof(struct binder_transaction_data) + 4];
@@ -697,6 +703,15 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                 uint8_t ibuf[128];
                 size_t n = put_string16(ibuf, g_c[si].name);
                 send_br_reply(g_c[ci].fd, ibuf, n);
+                return 1;
+            }
+
+            if (tr.target.handle == UB_FAKE_ACTIVITY_HANDLE) {
+                // 最小成功回复：status=0，再补一个 0 作常见返回值（void/bool/int 都能读）
+                uint8_t rep[16];
+                memset(rep, 0, sizeof(rep));
+                if (getenv("UB_TRACE_B")) fprintf(stderr, "  fake activity code=%u size=%zu\n", tr.code, plen);
+                send_br_reply(g_c[ci].fd, rep, 8);
                 return 1;
             }
 

@@ -14,6 +14,8 @@ struct rc_service {
     char path[256];
     char args[384];
     char klass[32];
+    char user[32];
+    char group[32];
     int oneshot;
     int disabled;
 };
@@ -91,6 +93,16 @@ static inline int rc_parse(const char *text, struct rc_ctx *c) {
         }
         if (!cur) continue;
         if (strncmp(s, "class ", 6) == 0) { snprintf(cur->klass, sizeof(cur->klass), "%s", s + 6); continue; }
+        if (strncmp(s, "user ", 5) == 0) { snprintf(cur->user, sizeof(cur->user), "%s", s + 5); continue; }
+        if (strncmp(s, "group ", 6) == 0) {
+            char g[32]; int f = 0; char *save = NULL; g[0] = 0;
+            for (char *t = strtok_r(s + 6, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
+                if (f == 0) snprintf(g, sizeof(g), "%s", t);
+                f++;
+            }
+            snprintf(cur->group, sizeof(cur->group), "%s", g);
+            continue;
+        }
         if (strncmp(s, "oneshot", 7) == 0) { cur->oneshot = 1; continue; }
         if (strncmp(s, "disabled", 8) == 0) { cur->disabled = 1; continue; }
         if (strncmp(s, "socket ", 7) == 0) {

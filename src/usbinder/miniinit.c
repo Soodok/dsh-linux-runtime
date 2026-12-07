@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/un.h>
+#include <grp.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,7 +25,14 @@ struct proc {
     int started;
     int done;        // oneshot 跑完
     int restarts;
+    long long next_ms;   // 下次允许重拉的时间（退避）
 };
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static struct rc_ctx g_rc;
 static struct proc g_p[MAXP];
@@ -89,6 +97,17 @@ static pid_t spawn(int i) {
 
     pid_t pid = fork();
     if (pid == 0) {
+        // 按 rc 的 user/group 降权（真实 init 也这么做）
+        const char *un = s->user[0] ? s->user : (s->group[0] ? s->group : NULL);
+        const char *gn = s->group[0] ? s->group : (s->user[0] ? s->user : NULL);
+        if (gn) {
+            int gid = rc_id(gn);
+            if (gid >= 0) { gid_t g = (gid_t)gid; setgroups(1, &g); setgid(g); }
+        }
+        if (un) {
+            int uid = rc_id(un);
+            if (uid >= 0) setuid((uid_t)uid);
+        }
         execve(s->path, argv, envp);
         fprintf(stderr, "miniinit: exec %s failed: %s\n", s->path, strerror(errno));
         _exit(127);
@@ -138,11 +157,22 @@ int main(int argc, char **argv) {
                 const struct rc_service *s = &g_rc.svc[g_p[i].idx];
                 printf("exit %s pid=%d rc=%d\n", s->name, (int)p, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
                 if (s->oneshot) { g_p[i].done = 1; g_p[i].pid = 0; break; }
-                // 非 oneshot：立刻重拉（真实 init 有退避，这里简化）
+                // 非 oneshot：按退避重拉（200ms 起，最长 5s；真实 init 是 5s 固定）
                 g_p[i].restarts++;
-                g_p[i].pid = spawn(g_p[i].idx);
-                printf("restart %s pid=%d (#%d)\n", s->name, (int)g_p[i].pid, g_p[i].restarts);
+                int delay = 200 * (g_p[i].restarts < 10 ? g_p[i].restarts : 10);
+                if (delay > 5000) delay = 5000;
+                g_p[i].next_ms = now_ms() + delay;
+                g_p[i].pid = 0;
+                printf("schedule %s in %dms (#%d)\n", s->name, delay, g_p[i].restarts);
                 break;
+            }
+        }
+        // 到点的服务重拉
+        for (int i = 0; i < g_np; i++) {
+            if (g_p[i].pid == 0 && !g_p[i].done && g_p[i].next_ms && now_ms() >= g_p[i].next_ms) {
+                g_p[i].next_ms = 0;
+                g_p[i].pid = spawn(g_p[i].idx);
+                printf("restart %s pid=%d (#%d)\n", g_rc.svc[g_p[i].idx].name, (int)g_p[i].pid, g_p[i].restarts);
             }
         }
         if (g_run_seconds && (time(NULL) - t0) >= g_run_seconds) break;

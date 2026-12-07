@@ -1,0 +1,154 @@
+// miniinit —— M3 的最小 init：读 .rc → 建 socket → 拉起服务 → 死了重拉
+// 用法：miniinit <rc 文件> [--sockdir DIR] [--run-seconds N]
+// 限制（原型）：只支持 service/socket/class/oneshot/disabled；参数按空格切分（不支持引号）；
+//               不实现 on 段、seclabel、capabilities、cgroup。
+#include "init_rc.h"
+#include "usbinder.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAXP 64
+struct proc {
+    int idx;         // 在 rc svc 数组里的下标
+    pid_t pid;
+    int started;
+    int done;        // oneshot 跑完
+    int restarts;
+};
+
+static struct rc_ctx g_rc;
+static struct proc g_p[MAXP];
+static int g_np;
+static const char *g_sockdir = "/data/local/tmp/guest/dev/socket";
+static int g_sockfd[RC_MAX];
+static int g_run_seconds = 0;
+
+// 逐级建目录（/data/local/tmp/guest/dev/socket 这种多级路径）
+static void mkdir_p(const char *path) {
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", path);
+    for (char *q = buf + 1; *q; q++) {
+        if (*q == '/') { *q = 0; mkdir(buf, 0777); *q = '/'; }
+    }
+    mkdir(buf, 0777);
+}
+
+static int mksock(const struct rc_socket *k) {
+    int fd;
+    if (strcmp(k->type, "dgram") == 0) fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    else if (strcmp(k->type, "seqpacket") == 0) fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    else fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/%s", g_sockdir, k->name);
+    unlink(sa.sun_path);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
+    if (strcmp(k->type, "stream") == 0 && listen(fd, 8) < 0) { close(fd); return -1; }
+    int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);   // init 的 socket 必须被继承
+    chmod(sa.sun_path, 0660);
+    return fd;
+}
+
+static pid_t spawn(int i) {
+    const struct rc_service *s = &g_rc.svc[i];
+    char argbuf[384];
+    snprintf(argbuf, sizeof(argbuf), "%s", s->args);
+    char *argv[32];
+    int an = 0;
+    argv[an++] = (char *)s->path;
+    for (char *t = strtok(argbuf, " "); t && an < 31; t = strtok(NULL, " ")) argv[an++] = t;
+    argv[an] = NULL;
+
+    // 环境：把每个 socket 的 fd 以 ANDROID_SOCKET_<name> 传下去
+    char envs[RC_MAX][96];
+    char *envp[RC_MAX + 8];
+    extern char **environ;
+    int en = 0;
+    for (char **e = environ; *e && en < 8; e++) envp[en++] = *e;
+    for (int k = 0; k < g_rc.nsock && k < RC_MAX; k++) {
+        if (g_sockfd[k] < 0) continue;
+        snprintf(envs[k], sizeof(envs[k]), "ANDROID_SOCKET_%s=%d", g_rc.sock[k].name, g_sockfd[k]);
+        envp[en++] = envs[k];
+    }
+    envp[en] = NULL;
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        execve(s->path, argv, envp);
+        fprintf(stderr, "miniinit: exec %s failed: %s\n", s->path, strerror(errno));
+        _exit(127);
+    }
+    return pid;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: %s <rc> [--sockdir DIR] [--run-seconds N]\n", argv[0]); return 2; }
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--sockdir") == 0 && i + 1 < argc) g_sockdir = argv[++i];
+        else if (strcmp(argv[i], "--run-seconds") == 0 && i + 1 < argc) g_run_seconds = atoi(argv[++i]);
+    }
+
+    FILE *f = fopen(argv[1], "r");
+    if (!f) { perror("open rc"); return 1; }
+    static char text[64 * 1024];
+    size_t n = fread(text, 1, sizeof(text) - 1, f);
+    text[n] = 0;
+    fclose(f);
+
+    if (rc_parse(text, &g_rc) < 0) { fprintf(stderr, "rc parse failed\n"); return 1; }
+    printf("miniinit: %d services, %d sockets\n", g_rc.nsvc, g_rc.nsock);
+
+    mkdir_p(g_sockdir);
+    for (int k = 0; k < g_rc.nsock; k++) {
+        g_sockfd[k] = mksock(&g_rc.sock[k]);
+        printf("socket %s -> fd=%d\n", g_rc.sock[k].name, g_sockfd[k]);
+    }
+
+    for (int i = 0; i < g_rc.nsvc && g_np < MAXP; i++) {
+        if (g_rc.svc[i].disabled) { printf("skip %s (disabled)\n", g_rc.svc[i].name); continue; }
+        g_p[g_np].idx = i;
+        g_p[g_np].pid = spawn(i);
+        g_p[g_np].started = 1;
+        printf("start %s pid=%d\n", g_rc.svc[i].name, (int)g_p[g_np].pid);
+        g_np++;
+    }
+
+    time_t t0 = time(NULL);
+    for (;;) {
+        int st = 0;
+        pid_t p = waitpid(-1, &st, WNOHANG);
+        if (p > 0) {
+            for (int i = 0; i < g_np; i++) {
+                if (g_p[i].pid != p) continue;
+                const struct rc_service *s = &g_rc.svc[g_p[i].idx];
+                printf("exit %s pid=%d rc=%d\n", s->name, (int)p, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+                if (s->oneshot) { g_p[i].done = 1; g_p[i].pid = 0; break; }
+                // 非 oneshot：立刻重拉（真实 init 有退避，这里简化）
+                g_p[i].restarts++;
+                g_p[i].pid = spawn(g_p[i].idx);
+                printf("restart %s pid=%d (#%d)\n", s->name, (int)g_p[i].pid, g_p[i].restarts);
+                break;
+            }
+        }
+        if (g_run_seconds && (time(NULL) - t0) >= g_run_seconds) break;
+        usleep(100 * 1000);
+    }
+
+    printf("miniinit: summary\n");
+    for (int i = 0; i < g_np; i++)
+        printf("  %s: restarts=%d done=%d\n", g_rc.svc[g_p[i].idx].name, g_p[i].restarts, g_p[i].done);
+    return 0;
+}

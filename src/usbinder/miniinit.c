@@ -262,11 +262,29 @@ static pid_t spawn(int i) {
     return pid;
 }
 
+static void usage(const char *a0) {
+    printf("miniinit —— 用户态 init（usbinder 实验用）\n\n");
+    printf("用法: %s <rc 文件> [选项]\n\n", a0);
+    printf("选项:\n");
+    printf("  --sockdir DIR       socket 目录（默认 /data/local/tmp/guest/dev/socket）\n");
+    printf("  --run-seconds N     跑 N 秒后退出（默认一直跑）\n");
+    printf("  --check             只解析并打印摘要，不启动任何服务\n");
+    printf("  -h, --help          显示本帮助\n\n");
+    printf("支持的服务字段: class oneshot disabled user group socket\n");
+    printf("支持的事件:     on property:NAME=VALUE { start / stop }\n");
+    printf("状态文件:       /data/local/tmp/guest/dev/{init.state,init.stats,init.log}\n");
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s <rc> [--sockdir DIR] [--run-seconds N]\n", argv[0]); return 2; }
+    if (argc < 2) { usage(argv[0]); return 2; }
+    int check_only = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(argv[0]); return 0; }
+    }
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--sockdir") == 0 && i + 1 < argc) g_sockdir = argv[++i];
         else if (strcmp(argv[i], "--run-seconds") == 0 && i + 1 < argc) g_run_seconds = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--check") == 0) check_only = 1;
     }
 
     FILE *f = fopen(argv[1], "r");
@@ -277,7 +295,21 @@ int main(int argc, char **argv) {
     fclose(f);
 
     if (rc_parse(text, &g_rc) < 0) { fprintf(stderr, "rc parse failed\n"); return 1; }
-    printf("miniinit: %d services, %d sockets\n", g_rc.nsvc, g_rc.nsock);
+    printf("miniinit: %d services, %d sockets, %d actions\n", g_rc.nsvc, g_rc.nsock, g_rc.nact);
+    if (check_only) {
+        for (int i = 0; i < g_rc.nsvc; i++) {
+            const struct rc_service *v = &g_rc.svc[i];
+            printf("  svc %-16s class=%-12s %s%s%s\n", v->name, v->klass[0] ? v->klass : "-",
+                   v->oneshot ? "oneshot " : "", v->disabled ? "disabled " : "",
+                   v->user[0] ? v->user : "");
+        }
+        for (int i = 0; i < g_rc.nsock; i++)
+            printf("  sock %-15s type=%s\n", g_rc.sock[i].name, g_rc.sock[i].type);
+        for (int i = 0; i < g_rc.nact; i++)
+            printf("  on   property:%s (%d cmds)\n", g_rc.act[i].trigger, g_rc.act[i].ncmd);
+        printf("check ok\n");
+        return 0;
+    }
 
     mkdir_p(g_sockdir);
     for (int k = 0; k < g_rc.nsock; k++) {

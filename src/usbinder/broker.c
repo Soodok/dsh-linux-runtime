@@ -643,6 +643,9 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
             }
             off += plen + osz;   // 命令流里 parcel 后面紧跟 offsets 表
 
+            if (getenv("UB_TRACE_B"))
+                fprintf(stderr, "  txn target=%u code=%u size=%zu osz=%zu flags=0x%x\n",
+                        tr.target.handle, tr.code, plen, osz, tr.flags);
             if (tr.target.handle == 0 || tr.target.handle == UB_SVCMGR_HANDLE) {
                 // 0x5f504e47 / 6 都按 listServices 处理：实测真机 service 二进制的
                 // listServices 代码不是 4（4 是 getService，逐个查名字用）。
@@ -695,6 +698,28 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
 
             int si = find_by_handle((uint32_t)tr.target.handle);
             int ni = si < 0 ? find_node((uint32_t)tr.target.handle) : -1;
+
+            // 伪 activity 服务（handle 900）必须在这里处理：它既不是注册服务也不是回调节点，
+            // 落到下面的 "si<0 && ni<0" 就会被当成未知句柄回空包（实测 attach code=25 就是这么被吞的）。
+            if (tr.target.handle == UB_FAKE_ACTIVITY_HANDLE) {
+                int nobj = 0;
+                for (size_t i = 0; i + 4 <= osz; i += 4) {
+                    uint32_t o;
+                    memcpy(&o, offp + i, 4);
+                    if (o + 4 <= plen) {
+                        uint32_t ty;
+                        memcpy(&ty, parcel + o, 4);
+                        if (ty == 0x73682a85u || ty == 0x73622a85u) nobj++;
+                    }
+                }
+                fprintf(stderr, "  FAKE activity code=%u size=%zu osz=%zu nobj=%d oneway=%d\n",
+                        tr.code, plen, osz, nobj, (tr.flags & 1) ? 1 : 0);
+                uint8_t rep[16];
+                memset(rep, 0, sizeof(rep));
+                send_br_reply(g_c[ci].fd, rep, 8);
+                return 1;
+            }
+
             if (si < 0 && ni < 0) { reply_read(g_c[ci].fd, NULL, 0); return 1; }
 
             // INTERFACE_TRANSACTION 由 broker 直接答（服务端没实现 AIDL descriptor 查询时
@@ -710,7 +735,20 @@ static int handle_cmds(int ci, const uint8_t *wbuf, size_t wsize, uint32_t read_
                 // 最小成功回复：status=0，再补一个 0 作常见返回值（void/bool/int 都能读）
                 uint8_t rep[16];
                 memset(rep, 0, sizeof(rep));
-                if (getenv("UB_TRACE_B")) fprintf(stderr, "  fake activity code=%u size=%zu\n", tr.code, plen);
+                {
+                    int nobj = 0;
+                    for (size_t i = 0; i + 4 <= osz; i += 4) {
+                        uint32_t o;
+                        memcpy(&o, offp + i, 4);
+                        if (o + 4 <= plen) {
+                            uint32_t ty;
+                            memcpy(&ty, parcel + o, 4);
+                            if (ty == 0x73682a85u || ty == 0x73622a85u) nobj++;
+                        }
+                    }
+                    fprintf(stderr, "  fake activity code=%u size=%zu osz=%zu nobj=%d\n",
+                            tr.code, plen, osz, nobj);
+                }
                 send_br_reply(g_c[ci].fd, rep, 8);
                 return 1;
             }

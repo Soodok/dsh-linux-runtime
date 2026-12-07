@@ -98,6 +98,86 @@ static void state_dump(void) {
     fclose(f);
 }
 
+// R78：属性触发器。属性存在一个 name=value 文件里（与 prop_shim 同源）。
+static const char *prop_file(void) {
+    const char *e = getenv("UB_PROP_FILE");
+    return (e && e[0]) ? e : "/data/local/tmp/guest/dev/props.txt";
+}
+
+static int prop_lookup(const char *key, char *out, size_t cap) {
+    FILE *f = fopen(prop_file(), "r");
+    if (!f) return 0;
+    char line[256];
+    int hit = 0;
+    size_t kl = strlen(key);
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, kl) == 0 && line[kl] == '=') {
+            char *v = line + kl + 1;
+            char *nl = strchr(v, '\n');
+            if (nl) *nl = 0;
+            snprintf(out, cap, "%s", v);
+            hit = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return hit;
+}
+
+static int svc_by_name(const char *name) {
+    for (int i = 0; i < g_rc.nsvc; i++) if (strcmp(g_rc.svc[i].name, name) == 0) return i;
+    return -1;
+}
+
+static pid_t spawn(int i);   // 定义在后部
+
+static void run_actions(void) {
+    static int fired[RC_MAX];
+    for (int a = 0; a < g_rc.nact; a++) {
+        if (fired[a]) continue;
+        char key[96], want[96];
+        snprintf(key, sizeof(key), "%s", g_rc.act[a].trigger);
+        char *eq = strchr(key, '=');
+        if (!eq) continue;
+        *eq = 0;
+        snprintf(want, sizeof(want), "%s", eq + 1);
+        char cur[128];
+        if (!prop_lookup(key, cur, sizeof(cur))) continue;
+        if (strcmp(cur, want) != 0) continue;
+        fired[a] = 1;
+        log_event("trigger %s=%s (%d cmds)", key, want, g_rc.act[a].ncmd);
+        for (int c = 0; c < g_rc.act[a].ncmd; c++) {
+            const char *cmd = g_rc.act[a].cmds[c];
+            if (strncmp(cmd, "start ", 6) == 0) {
+                int i = svc_by_name(cmd + 6);
+                if (i < 0) continue;
+                // disabled 的服务不在 g_p 里：触发器启动时补一条记录（真实 init 也是这样"升格"启动）
+                int k = -1;
+                for (int j = 0; j < g_np; j++) if (g_p[j].idx == i) { k = j; break; }
+                if (k < 0) {
+                    if (g_np >= MAXP) continue;
+                    k = g_np++;
+                    memset(&g_p[k], 0, sizeof(g_p[k]));
+                    g_p[k].idx = i;
+                }
+                if (g_p[k].pid) continue;
+                g_p[k].pid = spawn(i);
+                g_p[k].done = 0;
+                printf("trigger-start %s pid=%d\n", g_rc.svc[i].name, (int)g_p[k].pid);
+                log_event("start %s pid=%d (trigger)", g_rc.svc[i].name, (int)g_p[k].pid);
+            } else if (strncmp(cmd, "stop ", 5) == 0) {
+                int i = svc_by_name(cmd + 5);
+                for (int k = 0; k < g_np; k++) {
+                    if (g_p[k].idx == i && g_p[k].pid) {
+                        kill(g_p[k].pid, SIGKILL);
+                        log_event("stop %s pid=%d (trigger)", g_rc.svc[i].name, (int)g_p[k].pid);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static pid_t spawn(int i) {
     const struct rc_service *s = &g_rc.svc[i];
     char argbuf[384];
@@ -207,6 +287,7 @@ int main(int argc, char **argv) {
                 log_event("restart %s pid=%d restart=%d", g_rc.svc[g_p[i].idx].name, (int)g_p[i].pid, g_p[i].restarts);
             }
         }
+        run_actions();
         state_dump();
         if (g_run_seconds && (time(NULL) - t0) >= g_run_seconds) break;
         usleep(100 * 1000);

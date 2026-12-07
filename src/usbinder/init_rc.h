@@ -28,11 +28,19 @@ struct rc_socket {
     int gid;
 };
 
+struct rc_action {
+    char trigger[96];      // "demo.go=1"（来自 on property:NAME=VALUE）
+    char cmds[8][96];
+    int ncmd;
+};
+
 struct rc_ctx {
     struct rc_service svc[RC_MAX];
     int nsvc;
     struct rc_socket sock[RC_MAX];
     int nsock;
+    struct rc_action act[RC_MAX];
+    int nact;
 };
 
 // uid/gid 可能是数字或用户名（init 支持 root/system/shell 等）
@@ -51,6 +59,7 @@ static inline int rc_parse(const char *text, struct rc_ctx *c) {
     memset(c, 0, sizeof(*c));
     const char *p = text;
     struct rc_service *cur = NULL;
+    struct rc_action *cur_act = NULL;
     while (*p) {
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
@@ -69,8 +78,21 @@ static inline int rc_parse(const char *text, struct rc_ctx *c) {
         while (l && isspace((unsigned char)s[l - 1])) s[--l] = 0;
         if (!*s) continue;
 
+        if (strncmp(s, "on property:", 12) == 0) {
+            if (c->nact >= RC_MAX) continue;
+            cur = NULL;
+            cur_act = &c->act[c->nact++];
+            snprintf(cur_act->trigger, sizeof(cur_act->trigger), "%s", s + 12);
+            continue;
+        }
+        if (cur_act && !cur) {
+            // on 段里的命令（start/stop/setprop）
+            if (cur_act->ncmd < 8) snprintf(cur_act->cmds[cur_act->ncmd++], 96, "%s", s);
+            continue;
+        }
         if (strncmp(s, "service ", 8) == 0) {
             if (c->nsvc >= RC_MAX) continue;
+            cur_act = NULL;
             cur = &c->svc[c->nsvc++];
             char *tok = s + 8;
             char *sp = strchr(tok, ' ');

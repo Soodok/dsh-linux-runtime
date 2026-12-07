@@ -322,6 +322,14 @@ static pid_t spawn(int i) {
 
     pid_t pid = fork();
     if (pid == 0) {
+        // 真实 init 也这么做：只把 rc 声明的 socket 留给服务，其余继承来的 fd 全关掉。
+        // 不关的话，zygote 会把继承到的匿名 socketpair（例如 adb shell 的 pty 对）当成
+        // 非法 fd，报 "Unsupported AF_UNIX socket (fd=N) with empty path" 然后 abort。
+        for (int fd = 3; fd < 1024; fd++) {
+            int keep = 0;
+            for (int k = 0; k < g_rc.nsock; k++) if (g_sockfd[k] == fd) { keep = 1; break; }
+            if (!keep) close(fd);
+        }
         // 按 rc 的 user/group 降权（真实 init 也这么做）
         const char *un = s->user[0] ? s->user : (s->group[0] ? s->group : NULL);
         const char *gn = s->group[0] ? s->group : (s->user[0] ? s->user : NULL);
@@ -338,7 +346,12 @@ static pid_t spawn(int i) {
         snprintf(logpath, sizeof(logpath), "/data/local/tmp/guest/dev/log");
         mkdir_p(logpath);
         snprintf(logpath, sizeof(logpath), "/data/local/tmp/guest/dev/log/%s.log", s->name);
-        int lf = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        // UB_SVC_LOG=null 时把服务输出丢到 /dev/null：zygote 对继承的 fd 有白名单校验，
+        // 一个普通日志文件会被判 "Not allowlisted" 然后 abort。
+        const char *logmode = getenv("UB_SVC_LOG");
+        int lf = -1;
+        if (logmode && strcmp(logmode, "null") == 0) lf = open("/dev/null", O_WRONLY);
+        else lf = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (lf >= 0) { dup2(lf, 1); dup2(lf, 2); if (lf > 2) close(lf); }
         execve(s->path, argv, envp);
         fprintf(stderr, "miniinit: exec %s failed: %s\n", s->path, strerror(errno));

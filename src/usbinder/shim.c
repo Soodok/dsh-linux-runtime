@@ -127,6 +127,67 @@ int open(const char *path, int flags, ...) {
     return hook_open(path, flags, mode);
 }
 
+// ---- M2：文件元数据族（toybox 的 UND 符号实测：stat/lstat/fstatat/access/faccessat/readlink/readlinkat）----
+// 只做路径重写，语义交给内核；这样 ls -l /system/bin、stat、readlink 都能正常工作。
+#include <sys/stat.h>
+
+static const char *pm_ro_check(const char *path, int flags, int *reject) {
+    int r = 0;
+    const char *p = pm_maybe_rewrite(path, flags, &r);
+    if (r) { errno = EROFS; }
+    *reject = r;
+    return p;
+}
+
+int stat(const char *path, struct stat *st) {
+    int rej = 0;
+    const char *p = pm_ro_check(path, O_RDONLY, &rej);
+    if (rej) return -1;
+    return (int)syscall(SYS_newfstatat, AT_FDCWD, p, st, 0);
+}
+
+int lstat(const char *path, struct stat *st) {
+    int rej = 0;
+    const char *p = pm_ro_check(path, O_RDONLY, &rej);
+    if (rej) return -1;
+    return (int)syscall(SYS_newfstatat, AT_FDCWD, p, st, AT_SYMLINK_NOFOLLOW);
+}
+
+int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
+    int rej = 0;
+    const char *p = pm_ro_check(path, O_RDONLY, &rej);
+    if (rej) return -1;
+    return (int)syscall(SYS_newfstatat, dirfd, p, st, flags);
+}
+
+int access(const char *path, int mode) {
+    int rej = 0;
+    const char *p = pm_ro_check(path, O_RDONLY, &rej);
+    if (rej) return -1;
+    return (int)syscall(SYS_faccessat, AT_FDCWD, p, mode, 0);
+}
+
+int faccessat(int dirfd, const char *path, int mode, int flags) {
+    int rej = 0;
+    const char *p = pm_ro_check(path, O_RDONLY, &rej);
+    if (rej) return -1;
+    return (int)syscall(SYS_faccessat, dirfd, p, mode, flags);
+}
+
+ssize_t readlink(const char *path, char *buf, size_t len) {
+    int rej = 0;
+    const char *p = pm_ro_check(path, O_RDONLY, &rej);
+    if (rej) return -1;
+    return (ssize_t)syscall(SYS_readlinkat, AT_FDCWD, p, buf, len);
+}
+
+ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t len) {
+    int rej = 0;
+    const char *p = pm_ro_check(path, O_RDONLY, &rej);
+    if (rej) return -1;
+    return (ssize_t)syscall(SYS_readlinkat, dirfd, p, buf, len);
+}
+
 // fortify 形态：libbinder 的未定义符号里就是 __open_2（不是 open），
 // 只拦 open/open64/openat 会全部漏掉 —— 这是实测 558 个真服务的原因。
 int __open_2(const char *path, int flags) {

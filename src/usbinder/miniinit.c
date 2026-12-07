@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 #include <sys/un.h>
 #include <grp.h>
+#include <sys/syscall.h>
 #include <stdarg.h>
 #include <time.h>
 #include <unistd.h>
@@ -52,6 +53,17 @@ static void mkdir_p(const char *path) {
     mkdir(buf, 0777);
 }
 
+// R79：按 class 排序启动（真实 init 的 class_start 语义的简化）
+static int class_rank(const char *k) {
+    if (!k || !k[0]) return 5;
+    if (strcmp(k, "core") == 0) return 0;
+    if (strcmp(k, "early_services") == 0) return 1;
+    if (strcmp(k, "hal") == 0) return 2;
+    if (strcmp(k, "main") == 0) return 3;
+    if (strcmp(k, "late_start") == 0) return 4;
+    return 5;
+}
+
 static int mksock(const struct rc_socket *k) {
     int fd;
     if (strcmp(k->type, "dgram") == 0) fd = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -68,6 +80,8 @@ static int mksock(const struct rc_socket *k) {
     int fl = fcntl(fd, F_GETFD);
     if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);   // init 的 socket 必须被继承
     chmod(sa.sun_path, 0660);
+    // R80：按 rc 的 uid/gid 设置属主（真实 init 也这么做）
+    if (k->uid >= 0 || k->gid >= 0) chown(sa.sun_path, (uid_t)k->uid, (gid_t)k->gid);
     return fd;
 }
 
@@ -216,6 +230,13 @@ static pid_t spawn(int i) {
             int uid = rc_id(un);
             if (uid >= 0) setuid((uid_t)uid);
         }
+        // R92：服务输出重定向到自己的日志文件（真实 init 也把服务输出收走）
+        char logpath[256];
+        snprintf(logpath, sizeof(logpath), "/data/local/tmp/guest/dev/log");
+        mkdir_p(logpath);
+        snprintf(logpath, sizeof(logpath), "/data/local/tmp/guest/dev/log/%s.log", s->name);
+        int lf = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (lf >= 0) { dup2(lf, 1); dup2(lf, 2); if (lf > 2) close(lf); }
         execve(s->path, argv, envp);
         fprintf(stderr, "miniinit: exec %s failed: %s\n", s->path, strerror(errno));
         _exit(127);
@@ -246,7 +267,16 @@ int main(int argc, char **argv) {
         printf("socket %s -> fd=%d\n", g_rc.sock[k].name, g_sockfd[k]);
     }
 
-    for (int i = 0; i < g_rc.nsvc && g_np < MAXP; i++) {
+    // R79：按 class 顺序启动（稳定排序：同 class 保持 rc 里的先后）
+    int order[RC_MAX];
+    for (int i = 0; i < g_rc.nsvc; i++) order[i] = i;
+    for (int i = 0; i < g_rc.nsvc; i++)
+        for (int j = i + 1; j < g_rc.nsvc; j++)
+            if (class_rank(g_rc.svc[order[j]].klass) < class_rank(g_rc.svc[order[i]].klass)) {
+                int t = order[i]; order[i] = order[j]; order[j] = t;
+            }
+    for (int oi = 0; oi < g_rc.nsvc && g_np < MAXP; oi++) {
+        int i = order[oi];
         if (g_rc.svc[i].disabled) { printf("skip %s (disabled)\n", g_rc.svc[i].name); continue; }
         g_p[g_np].idx = i;
         g_p[g_np].pid = spawn(i);

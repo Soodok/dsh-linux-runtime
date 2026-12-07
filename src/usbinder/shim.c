@@ -4,6 +4,7 @@
 // 要点：真实现一律走 syscall()，不用 dlsym(RTLD_NEXT)。
 //       dlsym 本身可能触发 ioctl/mmap，在 preload 里递归会死锁（实测卡死无输出）。
 #include "usbinder.h"
+#include "pathmap.h"
 #include <linux/android/binder.h>
 #include <stdarg.h>
 #include <sys/syscall.h>
@@ -92,7 +93,22 @@ static void shim_trace(const char *msg, const char *detail) {
     syscall(SYS_close, fd);
 }
 
+// M2 文件视图：把 guest 路径重写成我们的树；表里标只读的拒绝写（EROFS）
+static const char *pm_maybe_rewrite(const char *path, int flags, int *reject) {
+    static __thread char buf[512];
+    *reject = 0;
+    if (!path || path[0] != '/') return path;
+    int ro = 0;
+    if (pm_resolve(path, buf, sizeof(buf), &ro) != PM_REWRITE) return path;
+    if (ro && (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND))) { *reject = 1; return path; }
+    return buf;
+}
+
 static int hook_open(const char *path, int flags, mode_t mode) {
+    int reject = 0;
+    const char *rp = pm_maybe_rewrite(path, flags, &reject);
+    if (reject) { errno = EROFS; return -1; }
+    path = rp;
     if (path && strstr(path, "binder")) shim_trace("open:", path);
     // UB_PASS=1：透传给**真实** binder，只记录写缓冲，用来取得"工作状态下"的真实事务样本
     if (is_binder_path(path) && getenv("UB_PASS"))
@@ -119,7 +135,10 @@ int __open_2(const char *path, int flags) {
 
 int __openat_2(int dirfd, const char *path, int flags) {
     if (is_binder_path(path)) return hook_open(path, flags, 0);
-    return (int)syscall(SYS_openat, dirfd, path, flags, 0);
+    int reject = 0;
+    const char *rp = pm_maybe_rewrite(path, flags, &reject);
+    if (reject) { errno = EROFS; return -1; }
+    return (int)syscall(SYS_openat, dirfd, rp, flags, 0);
 }
 
 int open64(const char *path, int flags, ...) {

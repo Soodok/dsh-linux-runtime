@@ -344,16 +344,22 @@ static pid_t spawn(int i) {
             if (uid >= 0) setuid((uid_t)uid);
         }
         // R92：服务输出重定向到自己的日志文件（真实 init 也把服务输出收走）
+        // ★R87：日志目录也要能覆盖 —— 否则测试脚本用 UB_LOG_FILE 隔离了 init 日志，
+        //   服务日志还固定在 /data/local/tmp/guest/dev/log，两边对不上，
+        //   「服务为什么挂了」完全看不到（tombstoned 就是这样白跑一轮的）。
         char logpath[256];
-        snprintf(logpath, sizeof(logpath), "/data/local/tmp/guest/dev/log");
+        const char *logdir_env = getenv("UB_SVC_LOGDIR");
+        if (logdir_env && logdir_env[0]) snprintf(logpath, sizeof(logpath), "%s", logdir_env);
+        else snprintf(logpath, sizeof(logpath), "/data/local/tmp/guest/dev/log");
         mkdir_p(logpath);
-        snprintf(logpath, sizeof(logpath), "/data/local/tmp/guest/dev/log/%s.log", s->name);
+        char logfile[320];
+        snprintf(logfile, sizeof(logfile), "%s/%s.log", logpath, s->name);
         // UB_SVC_LOG=null 时把服务输出丢到 /dev/null：zygote 对继承的 fd 有白名单校验，
         // 一个普通日志文件会被判 "Not allowlisted" 然后 abort。
         const char *logmode = getenv("UB_SVC_LOG");
         int lf = -1;
         if (logmode && strcmp(logmode, "null") == 0) lf = open("/dev/null", O_WRONLY);
-        else lf = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        else lf = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (lf >= 0) { dup2(lf, 1); dup2(lf, 2); if (lf > 2) close(lf); }
         execve(s->path, argv, envp);
         fprintf(stderr, "miniinit: exec %s failed: %s\n", s->path, strerror(errno));

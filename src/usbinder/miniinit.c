@@ -76,7 +76,12 @@ static int mksock(const struct rc_socket *k) {
     snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/%s", g_sockdir, k->name);
     unlink(sa.sun_path);
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
-    if (strcmp(k->type, "stream") == 0 && listen(fd, 8) < 0) { close(fd); return -1; }
+    // ★真 init 对 stream 与 seqpacket 都做 listen（tombstoned 用的就是 seqpacket）。
+    //   原来只对 stream 做，导致 init 交给服务的 seqpacket socket 处于「已绑定但未监听」，
+    //   服务如果依赖 init 的 listen（而不是自己再 listen）就会 accept 失败。
+    //   实测（R37）：SOCKTEST_TYPE=5（SOCK_SEQPACKET）但 SO_ACCEPTCONN=0。
+    if ((strcmp(k->type, "stream") == 0 || strcmp(k->type, "seqpacket") == 0)
+        && listen(fd, 8) < 0) { close(fd); return -1; }
     int fl = fcntl(fd, F_GETFD);
     if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);   // init 的 socket 必须被继承
     chmod(sa.sun_path, 0660);

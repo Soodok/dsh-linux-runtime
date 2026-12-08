@@ -130,6 +130,15 @@ static inline int rc_parse(const char *text, struct rc_ctx *c) {
         line[len] = 0;
         if (eol) p = eol + 1; else p += len;
 
+        // ★行首缩进判定：init 用缩进来区分「属于上一个块的命令」与「新语句」。
+        //   旧实现没有这个判据，导致 on 段会把后面所有 service 行都当成命令吞掉
+        //   （实测：.rc 里 on boot 之后写 service，解析结果 0 services / 6 cmds）。
+        int indented = 0;
+        for (const char *q = line; *q; q++) {
+            if (*q == ' ' || *q == '\t') { indented = 1; continue; }
+            break;
+        }
+
         // ★R90：分词统一交给 rc_tokenize —— 引号内的空白与 # 都按字面，
         //   反斜杠按 init 的转义表处理，# 只在 token 起始处起注释。
         char tbuf[840];
@@ -146,6 +155,7 @@ static inline int rc_parse(const char *text, struct rc_ctx *c) {
             snprintf(cur_act->trigger, sizeof(cur_act->trigger), "%s", argv[1]);
             continue;
         }
+        if (!indented) cur_act = NULL;   // 顶格的新语句：结束上一个 on 块
         if (cur_act && !cur) {
             // on 段里的命令（start/stop/setprop），逐行保留原样（命令内部不再分词）
             if (cur_act->ncmd < 8) {

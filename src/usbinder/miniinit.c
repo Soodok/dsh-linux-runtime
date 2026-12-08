@@ -403,8 +403,15 @@ int main(int argc, char **argv) {
         }
         for (int i = 0; i < g_rc.nsock; i++)
             printf("  sock %-15s type=%s\n", g_rc.sock[i].name, g_rc.sock[i].type);
-        for (int i = 0; i < g_rc.nact; i++)
-            printf("  on   property:%s (%d cmds)\n", g_rc.act[i].trigger, g_rc.act[i].ncmd);
+        for (int i = 0; i < g_rc.nact; i++) {
+            // trigger 里已经带了 "property:" 前缀（on property:NAME=VALUE），
+            // 这里不能再加一次，否则打印成 property:property:xxx=1（R68 发现的显示 bug）
+            const char *tg = g_rc.act[i].trigger;
+            if (strncmp(tg, "property:", 9) == 0)
+                printf("  on   %s (%d cmds)\n", tg, g_rc.act[i].ncmd);
+            else
+                printf("  on   property:%s (%d cmds)\n", tg, g_rc.act[i].ncmd);
+        }
         printf("check ok\n");
         return 0;
     }

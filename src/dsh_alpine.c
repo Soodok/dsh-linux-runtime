@@ -1010,9 +1010,16 @@ static int env_drop_host(const char *e) {
     //   （`activeRoots` 返回的是宿主 File）—— `looks_like_host_path()` 正好命中。
     //   这样既堵住泄漏，又保留「容器内自己设的照常传下去」，与 LD_* 同一套语义。
     {
+        // ★ANDROID_* 也走「按值判断」：宿主的 ANDROID_ROOT=/system 这种值在容器里
+        //   恰恰是我们要的（我们把 /system 挂进来），一刀切丢掉会让 guest 环境里
+        //   完全没有 ANDROID_ROOT/ANDROID_DATA —— R41 实测就是这么发现根因的。
         static const char *ld[] = { "LD_LIBRARY_PATH", "LD_PRELOAD",
-                                    "PYTHONHOME", "PYTHONPATH" };
-        for (unsigned i = 0; i < 4; i++) {
+                                    "PYTHONHOME", "PYTHONPATH",
+                                    "ANDROID_DATA", "ANDROID_ROOT", "ANDROID_STORAGE",
+                                    "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT",
+                                    "ANDROID_TZDATA_ROOT", "ANDROID_RUNTIME_ROOT",
+                                    "ANDROID_ASSETS" };
+        for (unsigned i = 0; i < (unsigned)(sizeof(ld) / sizeof(ld[0])); i++) {
             const char *b = ld[i];
             unsigned k = 0;
             while (b[k] && e[k] == b[k]) k++;
@@ -1023,9 +1030,6 @@ static int env_drop_host(const char *e) {
     static const char *bad[] = {
         "PREFIX", "SHELL",
         "BOOTCLASSPATH", "ASEC_MOUNTPOINT", "EXTERNAL_STORAGE",
-        "ANDROID_DATA", "ANDROID_ROOT", "ANDROID_STORAGE", "ANDROID_ART_ROOT",
-        "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT", "ANDROID_RUNTIME_ROOT",
-        "ANDROID_ASSETS",
         // TMPDIR / TMP / TEMP：宿主的临时目录在容器里不存在（实测宿主 TMPDIR=
         // /data/local/tmp 泄漏进容器后，@deepseek-ai/dsh-spill-local 的
         // mkdtemp(join(tmpdir(), ...)) 直接 ENOENT，插件 activate 失败、
@@ -1218,6 +1222,12 @@ static void env_fill_defaults(void) {
     // 实测：宿主 TMPDIR 泄漏进来时一跑就 ENOENT（见 env_drop_host 的注释）。
     if (!env_has_("TMPDIR") && g_env_count < 127)
         scopy_(g_env_store[g_env_count++], "TMPDIR=/tmp");
+    // R41：Android 语义的根目录。传进来的宿主值已在 env_drop_host 里按值判断，
+    // 这里兜底填容器自己的默认值（与 -m /system:/system、-m /data:/data 对应）。
+    if (!env_has_("ANDROID_ROOT") && g_env_count < 127)
+        scopy_(g_env_store[g_env_count++], "ANDROID_ROOT=/system");
+    if (!env_has_("ANDROID_DATA") && g_env_count < 127)
+        scopy_(g_env_store[g_env_count++], "ANDROID_DATA=/data");
 }
 
 static int scmp_(const char *a, const char *b) {

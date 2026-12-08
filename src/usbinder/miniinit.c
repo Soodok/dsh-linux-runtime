@@ -86,6 +86,8 @@ static int mksock(const struct rc_socket *k) {
 }
 
 // R75：结构化状态与事件日志
+// 路径都支持用环境变量覆盖，测试脚本才能把它们放进自己的临时目录，
+// 不去碰全局的 /data/local/tmp/guest/dev（R89 的用例脚本就是被这个坑到的）。
 static const char *g_statef = "/data/local/tmp/guest/dev/init.state";
 static const char *g_logf = "/data/local/tmp/guest/dev/init.log";
 
@@ -383,6 +385,17 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--sockdir") == 0 && i + 1 < argc) g_sockdir = argv[++i];
         else if (strcmp(argv[i], "--run-seconds") == 0 && i + 1 < argc) g_run_seconds = atoi(argv[++i]);
         else if (strcmp(argv[i], "--check") == 0) check_only = 1;
+    }
+
+    {
+        const char *e;
+        if ((e = getenv("UB_STATE_FILE")) && e[0]) g_statef = e;
+        if ((e = getenv("UB_LOG_FILE"))   && e[0]) g_logf   = e;
+        if ((e = getenv("UB_STATS_FILE")) && e[0]) g_statsf = e;
+        // 日志/状态文件所在目录要先建出来，否则 miniinit 静默丢日志
+        char dd[512]; snprintf(dd, sizeof dd, "%s", g_logf);
+        char *sl = strrchr(dd, '/');
+        if (sl) { *sl = 0; mkdir_p(dd); }
     }
 
     FILE *f = fopen(argv[1], "r");

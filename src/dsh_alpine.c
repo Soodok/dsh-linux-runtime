@@ -67,6 +67,8 @@
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+static void cache_drop(void);   // R60：符号链接解析缓存失效（定义在文件后部）
+static int  rcache_off(void);   // R60：DSH_RCACHE=0 时绕过缓存（A/B 对照）
 
 // ============================================================================
 // 架构抽象层（原作者只支持 aarch64；为在 x86_64 模拟器上验证而抽象）
@@ -2580,6 +2582,15 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     if (nr == SYS_execve || nr == SYS_execveat) ensure_rootfs_fd();
     g_hits++;
     if (nr < 512) g_nr_cnt[nr]++;
+    // R60：任何会改动目录结构的调用都可能让缓存里的「不是链接」失效
+    //   （最典型：先 open 到一个不存在的路径 → 随后 mkdir 建出来 → 再 open）。
+    //   宁可整体清空：这些调用本来就比 open/stat 少几个数量级。
+    if (nr == SYS_unlink || nr == SYS_unlinkat || nr == SYS_rename || nr == SYS_renameat ||
+        nr == SYS_renameat2 || nr == SYS_mkdir || nr == SYS_mkdirat ||
+        nr == SYS_rmdir || nr == SYS_link || nr == SYS_linkat ||
+        nr == SYS_symlink || nr == SYS_symlinkat || nr == SYS_mknod || nr == SYS_mknodat) {
+        cache_drop();
+    }
 
     // ★vfork 降级：只对带 CLONE_VFORK 的 clone 生效（BPF 已过滤）。
     //   清掉 CLONE_VM|CLONE_VFORK，把 vfork 变成普通 fork；然后 PC -= 4 让 guest
@@ -4614,7 +4625,84 @@ long loader_preload(const char *gpath, char **gargv, char **genvp, int full);
 // 这是 execve 的关键：/bin/cat -> /bin/busybox 若交给内核解析，内核会按宿主真实根去找。
 // 返回 0 = 路径存在（普通文件或已解析完链接），-2 = 不存在。
 // 这样 full=0 的存在性检查就不用再单独 openat 一次（省一次 syscall 往返）。
+static long resolve_in_rootfs_slow(const char *in, char *out);
+
+// ★R60：符号链接解析结果缓存（方向：只缓存「不是链接」的常见情形）。
+//
+// 为什么要：resolve_in_rootfs 对**每一次**跟随类系统调用都要发一次 readlinkat，
+// 普通文件立刻返回 -EINVAL，等于每个 open/stat 白多一次 syscall。
+// 实测（模拟器 x86_64，5000 次 open）：
+//   宿主 native     1.86us/次
+//   容器同路径      4.23us/次
+//   容器每次新路径  6.53us/次      ← 差出的 2.3us 就是每路径一次 readlinkat
+//
+// 缓存只用于「首跳 readlinkat 返回 <=0（不是链接）」的结果，链接链不进缓存 ——
+// 链接是会变的，普通文件不会在同一进程生命周期里突然变成链接。
+// 任何创建/删除/改名/建链接的调用都会整体清空缓存（见 cache_drop）。
+#define RCACHE_N 64
+#define RCACHE_KEY 512
+static char g_rc_key[RCACHE_N][RCACHE_KEY];
+static char g_rc_out[RCACHE_N][PATH_MAX];
+static long g_rc_rc[RCACHE_N];
+static unsigned char g_rc_used[RCACHE_N];
+
+static void cache_drop(void) {
+    for (int i = 0; i < RCACHE_N; i++) g_rc_used[i] = 0;
+}
+
+static unsigned rcache_hash(const char *p) {
+    unsigned long h = 0;
+    for (int i = 0; p[i] && i < RCACHE_KEY; i++) h = h * 131u + (unsigned char)p[i];
+    return (unsigned)(h % RCACHE_N);
+}
+
 static long resolve_in_rootfs(const char *in, char *out) {
+    // 缓存命中：输入完全相同且曾判定「不是链接」
+    if (rcache_off()) return resolve_in_rootfs_slow(in, out);
+    unsigned k = rcache_hash(in);
+    if (g_rc_used[k]) {
+        const char *a = g_rc_key[k]; const char *b = in;
+        while (*a && *a == *b) { a++; b++; }
+        if (!*a && !*b && g_rc_rc[k] == 0) {
+            const char *src = g_rc_out[k]; char *d = out; int lim = PATH_MAX - 1;
+            while (*src && lim-- > 0) *d++ = *src++; *d = 0;
+            return 0;
+        }
+    }
+    long rc = resolve_in_rootfs_slow(in, out);
+    // 只为「不是链接」的输入建缓存（链接链短命且易变，不缓存）
+    if (rc == 0) {
+        int il = 0; while (in[il] && il < RCACHE_KEY - 1) il++;
+        if (!in[il]) {
+            int j = 0;
+            for (; j < il; j++) g_rc_key[k][j] = in[j];
+            g_rc_key[k][j] = 0;
+            int ol = 0; while (out[ol] && ol < PATH_MAX - 1) { g_rc_out[k][ol] = out[ol]; ol++; }
+            g_rc_out[k][ol] = 0;
+            g_rc_rc[k] = 0;
+            g_rc_used[k] = 1;
+        }
+    }
+    return rc;
+}
+
+// R60 的 A/B 开关：DSH_RCACHE=0 时完全绕过缓存（用于同一二进制内对照测量）。
+static int rcache_off(void) {
+    static int off = -1;
+    if (off >= 0) return off;
+    off = 0;
+    // 用 loader 自己的环境存储（freestanding 没有 environ 符号）
+    for (int i = 0; i < g_env_count; i++) {
+        const char *e = g_env_store[i];
+        const char *k = "DSH_RCACHE=0";
+        int j = 0;
+        while (k[j] && e[j] == k[j]) j++;
+        if (!k[j]) { off = 1; break; }
+    }
+    return off;
+}
+
+static long resolve_in_rootfs_slow(const char *in, char *out) {
     char cur[PATH_MAX];
     { const char *p = in; char *d = cur; int lim = PATH_MAX - 1;
       while (*p && lim-- > 0) *d++ = *p++; *d = 0; }

@@ -54,6 +54,67 @@ static inline int rc_id(const char *t) {
     return -1;
 }
 
+
+// ================= 行内分词（R90：引号 / 转义 / 注释边界）=================
+//
+// 为什么要单独一层：旧实现用 strchr/rstrip + strtok_r，等于「空白切 + # 一律砍」。
+// 这在真实 .rc 上会出错，实测三类：
+//   1. service x /bin/sh -c "echo hello world"   → args 被切成 3 段（引号失效）
+//   2. socket name "foo#bar"                     → # 之后被当注释砍掉
+//   3. 带 \" 的转义串                            → 引号配对错乱
+// init 的规则（tokenizer.cpp）：
+//   · 空白（空格/制表/回车）在引号外是分隔符，引号内原样保留；
+//   · " 与 ' 都切换「引号内」状态（不做嵌套配对，与 init 一致）；
+//   · 反斜杠：\n→换行、\t→制表、\r→回车、\\→反斜杠、\"→引号、\'→单引号，
+//     其余字符保留该字符本身（init 也是这么做的，不报错）；
+//   · # 只在**token 起始位置**（且不在引号内）起注释；出现在 token 中间是普通字符。
+//
+// 返回 token 数；buf 被写成 NUL 分隔的连续串，argv 指向各自起点。
+#define RC_MAXARG 24
+static inline int rc_tokenize(const char *line, char *buf, int bufsz,
+                              char **argv, int maxargv) {
+    int bi = 0;
+    int ac = 0;
+    int quoted = 0;      // 0 无引号，1 双引号，2 单引号
+    int started = 0;     // 当前 token 是否已开始（用于「# 仅在 token 起始」判断）
+    if (maxargv <= 0 || bufsz <= 1) return 0;
+    for (const char *p = line; *p; p++) {
+        char ch = *p;
+        if (!quoted && (ch == ' ' || ch == '\t' || ch == '\r')) {
+            if (started) { if (bi < bufsz - 1) buf[bi++] = 0; started = 0; }
+            continue;
+        }
+        if (!quoted && ch == '#') {
+            if (!started) break;          // token 起始处的注释：本行到此为止
+            // token 中间：按普通字符处理（见下方通用追加）
+        }
+        if (ch == '\\') {
+            p++;
+            if (!*p) break;               // 行尾孤反斜杠：忽略
+            char n = *p;
+            char o = n;
+            if (n == 'n') o = '\n';
+            else if (n == 't') o = '\t';
+            else if (n == 'r') o = '\r';
+            else if (n == '\\') o = '\\';
+            else if (n == '"') o = '"';
+            else if (n == '\'') o = '\'';
+            // 其余：保留字符本身（去掉了反斜杠）
+            if (!started) { if (ac >= maxargv) return ac; argv[ac++] = buf + bi; started = 1; }
+            if (bi < bufsz - 1) buf[bi++] = o;
+            continue;
+        }
+        if (ch == '"') { quoted = (quoted == 1) ? 0 : (quoted ? quoted : 1); continue; }
+        if (ch == '\'') { quoted = (quoted == 2) ? 0 : (quoted ? quoted : 2); continue; }
+        // 普通字符（含引号内的空白与 #）
+        if (!started) { if (ac >= maxargv) return ac; argv[ac++] = buf + bi; started = 1; }
+        if (bi < bufsz - 1) buf[bi++] = ch;
+    }
+    if (started && bi < bufsz) buf[bi] = 0;
+    else if (bi < bufsz) buf[bi] = 0;
+    return ac;
+}
+
 // 返回解析出的 service 数（<0 表示行太长等硬错误）
 static inline int rc_parse(const char *text, struct rc_ctx *c) {
     memset(c, 0, sizeof(*c));
@@ -63,84 +124,73 @@ static inline int rc_parse(const char *text, struct rc_ctx *c) {
     while (*p) {
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
-        if (len > 400) len = 400;
-        char line[420];
+        if (len > 400 * 2) len = 400 * 2;
+        char line[840];
         memcpy(line, p, len);
         line[len] = 0;
         if (eol) p = eol + 1; else p += len;
 
-        // 去注释与首尾空白
-        char *hash = strchr(line, '#');
-        if (hash) *hash = 0;
-        char *s = line;
-        while (*s && isspace((unsigned char)*s)) s++;
-        size_t l = strlen(s);
-        while (l && isspace((unsigned char)s[l - 1])) s[--l] = 0;
-        if (!*s) continue;
+        // ★R90：分词统一交给 rc_tokenize —— 引号内的空白与 # 都按字面，
+        //   反斜杠按 init 的转义表处理，# 只在 token 起始处起注释。
+        char tbuf[840];
+        char *argv[RC_MAXARG];
+        int ac = rc_tokenize(line, tbuf, (int)sizeof(tbuf), argv, RC_MAXARG);
+        if (ac <= 0) continue;
+        const char *s0 = argv[0];
 
-        if (strncmp(s, "on ", 3) == 0) {
+        if (strcmp(s0, "on") == 0 && ac >= 2) {
             if (c->nact >= RC_MAX) continue;
             cur = NULL;
             cur_act = &c->act[c->nact++];
-            snprintf(cur_act->trigger, sizeof(cur_act->trigger), "%s", s + 3);
+            // 触发器可能是 "property:name=value" 或 "boot" 这类单词
+            snprintf(cur_act->trigger, sizeof(cur_act->trigger), "%s", argv[1]);
             continue;
         }
         if (cur_act && !cur) {
-            // on 段里的命令（start/stop/setprop）
-            if (cur_act->ncmd < 8) snprintf(cur_act->cmds[cur_act->ncmd++], 96, "%s", s);
+            // on 段里的命令（start/stop/setprop），逐行保留原样（命令内部不再分词）
+            if (cur_act->ncmd < 8) {
+                char joined[96]; int j = 0;
+                for (int i = 0; i < ac && j < 94; i++) {
+                    if (i) joined[j++] = ' ';
+                    for (const char *q = argv[i]; *q && j < 94; q++) joined[j++] = *q;
+                }
+                joined[j] = 0;
+                snprintf(cur_act->cmds[cur_act->ncmd++], 96, "%s", joined);
+            }
             continue;
         }
-        if (strncmp(s, "service ", 8) == 0) {
+        if (strcmp(s0, "service") == 0 && ac >= 3) {
             if (c->nsvc >= RC_MAX) continue;
             cur_act = NULL;
             cur = &c->svc[c->nsvc++];
-            char *tok = s + 8;
-            char *sp = strchr(tok, ' ');
-            if (!sp) continue;
-            *sp = 0;
-            snprintf(cur->name, sizeof(cur->name), "%s", tok);
-            char *rest = sp + 1;
-            while (*rest == ' ') rest++;
-            char *sp2 = strchr(rest, ' ');
-            if (sp2) {
-                *sp2 = 0;
-                snprintf(cur->path, sizeof(cur->path), "%s", rest);
-                rest = sp2 + 1;
-                while (*rest == ' ') rest++;
-                snprintf(cur->args, sizeof(cur->args), "%s", rest);
-            } else {
-                snprintf(cur->path, sizeof(cur->path), "%s", rest);
+            snprintf(cur->name, sizeof(cur->name), "%s", argv[1]);
+            snprintf(cur->path, sizeof(cur->path), "%s", argv[2]);
+            // 参数：从 argv[3] 起原样拼回（★引号已在分词阶段剥掉，
+            //   这里重新拼是用空格连接，正是 exec 需要的形态；
+            //   需要保留空格的参数应在 .rc 里用引号，分词后仍是一个 token）
+            char args[384]; int ai = 0;
+            for (int i = 3; i < ac; i++) {
+                if (i > 3 && ai < 383) args[ai++] = ' ';
+                for (const char *q = argv[i]; *q && ai < 383; q++) args[ai++] = *q;
             }
+            args[ai] = 0;
+            snprintf(cur->args, sizeof(cur->args), "%s", args);
             continue;
         }
         if (!cur) continue;
-        if (strncmp(s, "class ", 6) == 0) { snprintf(cur->klass, sizeof(cur->klass), "%s", s + 6); continue; }
-        if (strncmp(s, "user ", 5) == 0) { snprintf(cur->user, sizeof(cur->user), "%s", s + 5); continue; }
-        if (strncmp(s, "group ", 6) == 0) {
-            char g[32]; int f = 0; char *save = NULL; g[0] = 0;
-            for (char *t = strtok_r(s + 6, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
-                if (f == 0) snprintf(g, sizeof(g), "%s", t);
-                f++;
-            }
-            snprintf(cur->group, sizeof(cur->group), "%s", g);
-            continue;
-        }
-        if (strncmp(s, "oneshot", 7) == 0) { cur->oneshot = 1; continue; }
-        if (strncmp(s, "disabled", 8) == 0) { cur->disabled = 1; continue; }
-        if (strncmp(s, "socket ", 7) == 0) {
+        if (strcmp(s0, "class") == 0 && ac >= 2) { snprintf(cur->klass, sizeof(cur->klass), "%s", argv[1]); continue; }
+        if (strcmp(s0, "user") == 0 && ac >= 2) { snprintf(cur->user, sizeof(cur->user), "%s", argv[1]); continue; }
+        if (strcmp(s0, "group") == 0 && ac >= 2) { snprintf(cur->group, sizeof(cur->group), "%s", argv[1]); continue; }
+        if (strcmp(s0, "oneshot") == 0) { cur->oneshot = 1; continue; }
+        if (strcmp(s0, "disabled") == 0) { cur->disabled = 1; continue; }
+        if (strcmp(s0, "socket") == 0 && ac >= 3) {
             if (c->nsock >= RC_MAX) continue;
             struct rc_socket *k = &c->sock[c->nsock++];
-            char *tok = s + 7;
-            int f = 0;
-            char *save = NULL;
-            for (char *t = strtok_r(tok, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
-                if (f == 0) snprintf(k->name, sizeof(k->name), "%s", t);
-                else if (f == 1) snprintf(k->type, sizeof(k->type), "%s", t);
-                else if (f == 2) snprintf(k->perm, sizeof(k->perm), "%s", t);
-                else if (f == 3) k->uid = rc_id(t);
-                else if (f == 4) k->gid = rc_id(t);
-                f++;
-            }
+            snprintf(k->name, sizeof(k->name), "%s", argv[1]);
+            snprintf(k->type, sizeof(k->type), "%s", argv[2]);
+            if (ac >= 4) snprintf(k->perm, sizeof(k->perm), "%s", argv[3]);
+            if (ac >= 5) k->uid = rc_id(argv[4]);
+            if (ac >= 6) k->gid = rc_id(argv[5]);
             continue;
         }
     }

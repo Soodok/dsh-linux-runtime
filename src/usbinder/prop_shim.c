@@ -17,6 +17,17 @@
 
 #define PROP_MAX 64
 
+// R109：可选查询记录 —— UB_PROP_TRACE=<file> 时把每次属性查询写一行。
+// 用来盘点「zygote / system_server 到底依赖哪些属性」，只追加、不阻塞。
+static void trace_query(const char *kind, const char *name) {
+    const char *f = getenv("UB_PROP_TRACE");
+    if (!f || !f[0]) return;
+    FILE *fp = fopen(f, "a");
+    if (!fp) return;
+    fprintf(fp, "%s %s\n", kind, name ? name : "(null)");
+    fclose(fp);
+}
+
 static const char *prop_file(void) {
     const char *p = getenv("UB_PROP_FILE");
     return (p && p[0]) ? p : "/data/local/tmp/guest/dev/props.txt";
@@ -66,6 +77,7 @@ static int store(const char *name, const char *val) {
 static char g_prop_name[64], g_prop_val[128];
 
 const void *__system_property_find(const char *name) {
+    trace_query("find", name);
     static char names[PROP_MAX][64], vals[PROP_MAX][128];
     int n = 0;
     load(names, vals, &n);
@@ -98,6 +110,7 @@ void __system_property_foreach(void (*propfn)(const void *, void *), void *cooki
 }
 
 int __system_property_get(const char *name, char *value) {
+    trace_query("get", name);
     static char names[PROP_MAX][64], vals[PROP_MAX][128];
     int n = 0;
     load(names, vals, &n);
@@ -113,5 +126,6 @@ int __system_property_get(const char *name, char *value) {
 }
 
 int __system_property_set(const char *name, const char *value) {
+    trace_query("set", name);
     return store(name, value);
 }

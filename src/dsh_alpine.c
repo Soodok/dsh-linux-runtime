@@ -557,14 +557,43 @@ static int cp_collect_valid(char **env, int *out, int max) {
     return n;
 }
 
+// ================= 协议 v2：显式长度头部 =================
+//
+// 旧协议靠「末尾连续两个 NUL」判断消息完整。这个自描述方式有两个死穴：
+//   1) 无法安全追加新段 —— 追加的段落在第二个 NUL 之后，接收侧认为已完整
+//      就不再读，剩下的字节留在 socket，下一次 recvmsg 拿到空 -> 卡死。
+//   2) 容量边界不可判 —— 消息恰好截断在 NUL 上时无法区分完整与缺后半。
+//
+// 新协议：固定 8 字节头部 + 确定长度负载。
+//   byte 0..1 : magic 0x44 0x41 (D A)
+//   byte 2    : version = 2
+//   byte 3    : flags (保留 0)
+//   byte 4..7 : payload_len 无符号小端
+#define CP_HDR_LEN 8
+#define CP_TAG_WANT "WANTFD="
+#define CP_TAG_WANT_LEN 7
+
+static void cp_hdr_write(char *m, unsigned long payload_len) {
+    m[0] = 0x44; m[1] = 0x41; m[2] = 2; m[3] = 0;
+    m[4] = (char)(payload_len & 0xff);
+    m[5] = (char)((payload_len >> 8) & 0xff);
+    m[6] = (char)((payload_len >> 16) & 0xff);
+    m[7] = (char)((payload_len >> 24) & 0xff);
+}
+
+static long cp_hdr_payload_len(const char *m) {
+    if (m[0] != 0x44 || m[1] != 0x41 || m[2] != 2) return -1;
+    return (long)m[4] | ((long)m[5] << 8) | ((long)m[6] << 16) | ((long)m[7] << 24);
+}
+
 // 从消息内找 DSHFDWANT 行：期望格式 <path>\0...\0DSHFDWANT=<n>[,<n>]\0...
 // 返回解析出的个数；找不到返回 -1（调用方退回扫 env）。
 //
 // ★为什么要显式带：cleaner 看到的是它**自己**的环境变量，不是请求方的。
 //   让两侧各自扫 env 来对齐 fd 号码，前提就错了（实测发送侧 5、接收侧 23）。
 static int cp_want_from_msg(char *buf, long n, int *out, int max) {
-    const char *tag = "DSHFDWANT=";
-    long tl = 10;
+    const char *tag = CP_TAG_WANT;
+    long tl = CP_TAG_WANT_LEN;
     for (long i = 0; i + tl < n; i++) {
         int hit = 1;
         for (long k = 0; k < tl; k++) if (buf[i + k] != tag[k]) { hit = 0; break; }
@@ -672,29 +701,27 @@ static void cleaner_loop(long lfd, int socklen) {
             }
         }
 
-        // 循环读到「协议完整」为止：消息形态是 path\0argv[1..]\0\0ENV[1..]\0\0，
-        // 结束标志是连续两个 NUL 之后的那个 NUL（即末尾的 "\0\0" 已收全）。
-        // 简化判据：收到至少两个连续 NUL 且读到的最后一个字节是 NUL 就认为完整。
+        // 协议 v2：先读 8 字节头部拿到 payload_len，再读满负载。
+        // 旧协议的「末尾连续两个 NUL」判据已废弃（无法安全追加新段，见上面的注释）。
         long n = 0;
-        int done = 0, nulrun = 0;
-        // ★用 recvmsg 而不是 read：fd 只能通过 control 数据（SCM_RIGHTS）传过来。
-        //   控制缓冲 16 个 fd：一个 Android 服务通常 1~3 个 socket，16 足够。
+        int done = 0;
+        // fd 只能通过 control 数据（SCM_RIGHTS）传过来，所以必须用 recvmsg。
         int gotfds[CP_MAX_FDS]; int ngot = 0;
         static unsigned char ctrl[4096];
         int wantfds[CP_MAX_FDS]; int nwant = 0;
+        long need_total = -1;
         while (!done && n < (long)sizeof(buf) - 1) {
             struct cp_iovec iov; iov.base = buf + n; iov.len = sizeof(buf) - 1 - n;
             struct cp_msghdr mh; mh.name = 0; mh.namelen = 0; mh.iov = &iov; mh.iovlen = 1;
             mh.control = ctrl; mh.controllen = sizeof(ctrl); mh.flags = 0;
             long r = raw6(SYS_recvmsg /*recvmsg*/, cfd, (long)&mh, 0, 0, 0, 0);
             if (r <= 0) break;
-            // 从 control 里提取 SCM_RIGHTS 携带的 fd
             if (ngot == 0 && mh.controllen > 0) {
                 unsigned long off = 0;
                 while (off + sizeof(struct cp_cmsghdr) <= mh.controllen) {
                     struct cp_cmsghdr *ch = (struct cp_cmsghdr *)(ctrl + off);
                     if (ch->len < sizeof(struct cp_cmsghdr) || off + ch->len > mh.controllen) break;
-                    if (ch->level == 1 /*SOL_SOCKET*/ && ch->type == 1 /*SCM_RIGHTS*/) {
+                    if (ch->level == 1 && ch->type == 1) {
                         int cnt = (int)((ch->len - sizeof(struct cp_cmsghdr)) / sizeof(int));
                         int *fp = (int *)(ctrl + off + sizeof(struct cp_cmsghdr));
                         for (int q = 0; q < cnt && ngot < CP_MAX_FDS; q++) gotfds[ngot++] = fp[q];
@@ -702,22 +729,24 @@ static void cleaner_loop(long lfd, int socklen) {
                     off += (ch->len + sizeof(long) - 1) & ~(unsigned long)(sizeof(long) - 1);
                 }
             }
-            for (long k = n; k < n + r; k++) {
-                if (buf[k] == 0) { if (++nulrun >= 2 && k == n + r - 1) done = 1; }
-                else nulrun = 0;
-            }
             n += r;
+            if (need_total < 0 && n >= CP_HDR_LEN) {
+                long pl = cp_hdr_payload_len(buf);
+                if (pl < 0) { done = 1; n = 0; break; }   // 头部非法：当作空请求
+                need_total = CP_HDR_LEN + pl;
+                if (need_total > (long)sizeof(buf) - 1) { done = 1; n = 0; break; }
+            }
+            if (need_total >= 0 && n >= need_total) done = 1;
         }
-        // ★空请求（客户端 connect 后立刻 close，例如探活连接）**绝不能退出**。
-        //
-        // 旧实现这里是 `close(cfd); exit_group(0)` —— 一个探活连接就能把常驻
-        // cleaner 杀掉，之后同一条命令里的第二个 bionic 程序必然
-        // `BIONIC: cleaner_exec FAIL`。这与「常驻循环」的设计直接矛盾。
-        // 实测：cleaner_exec 里的探活（connect 后立即 close）会把 cleaner 打死，
-        // 于是本该正常的请求紧接着失败 —— 我为此白查了十几轮。
+        // 空请求（客户端 connect 后立刻 close 的探活连接）绝不能退出。
+        // 旧实现这里 exit_group(0)，一个探活连接就能把常驻 cleaner 杀掉。
         if (n <= 0) { raw6(SYS_close /*close*/, cfd, 0, 0, 0, 0, 0); continue; }
-        buf[n] = 0;
-        char *path = buf;
+        // 去掉头部，把 buf 指向负载，后面按旧分段规则解析
+        long plen2 = cp_hdr_payload_len(buf);
+        if (plen2 < 0) { raw6(SYS_close /*close*/, cfd, 0, 0, 0, 0, 0); continue; }
+        for (long k = 0; k < plen2; k++) buf[k] = buf[CP_HDR_LEN + k];
+        n = plen2;
+        buf[n] = 0;        char *path = buf;
         long plen = 0; while (path[plen]) plen++;
         char *p = buf + plen + 1;
         char *av[ARGV_MAX + 1]; int ac = 0;
@@ -779,6 +808,7 @@ static void cleaner_loop(long lfd, int socklen) {
         //   新做法：消息里带一行 DSHFDWANT=<n>[,...]，接收侧直接照它装。
         //   没有这一行（老协议）时退回扫 env，保持向后兼容。
         nwant = cp_want_from_msg(buf, n, wantfds, CP_MAX_FDS);
+        ldr_log2("CLEANER_MSG n=", n, " msgwant=", nwant);
         if (nwant < 0) nwant = cp_scan_wanted(use_env, wantfds, CP_MAX_FDS);
         if (ngot > 0) {
             for (int q = 0; q < ngot; q++) ldr_log2("CLEANER_GOT fd=", gotfds[q], " want=", (q < nwant) ? wantfds[q] : -1);
@@ -946,7 +976,8 @@ static int cleaner_exec(const char *hostpath, char **gargv, char **genv_cur) {
     // 尾巴的变量 —— npm/pip/构建脚本读到错误的配置值却没有任何提示。
     // 这与 #63 的「短写」是同一类病：**容量边界处必须报错，不能悄悄截断**。
     static char msg[65536];
-    long n = 0;
+    // ★协议 v2：前 8 字节是头部，payload 从 CP_HDR_LEN 开始，最后回填长度。
+    long n = CP_HDR_LEN;
     int trunc = 0;
     for (const char *q = hostpath; *q; q++) { if (n >= (long)sizeof(msg) - 2) { trunc = 1; break; } msg[n++] = *q; }
     msg[n++] = 0;
@@ -994,6 +1025,25 @@ static int cleaner_exec(const char *hostpath, char **gargv, char **genv_cur) {
         return -1;
     }
     msg[n++] = 0;
+    // ★协议 v2 尾部：把目标 fd 号显式带给 cleaner。
+    //   为什么必须显式：cleaner 看到的是它**自己**的环境变量，不是请求方的；
+    //   让两侧各自扫 env 来对齐号码，前提就错了（实测发送侧要装 5、接收侧算成 23）。
+    int passfds[CP_MAX_FDS];
+    int npass = cp_collect_valid(genv_cur, passfds, CP_MAX_FDS);
+    if (npass > 0) {
+        for (int q = 0; q < CP_TAG_WANT_LEN; q++) msg[n++] = CP_TAG_WANT[q];
+        for (int q = 0; q < npass; q++) {
+            if (q) msg[n++] = ',';
+            char nm[8]; int k = 0; int v2 = passfds[q];
+            if (v2 == 0) nm[k++] = '0';
+            while (v2) { nm[k++] = (char)('0' + (v2 % 10)); v2 /= 10; }
+            while (k) msg[n++] = nm[--k];
+        }
+        msg[n++] = 0;
+        msg[n++] = 0;   // payload 终止
+    }
+    // 回填头部长度（payload 从 CP_HDR_LEN 到 n）
+    cp_hdr_write(msg, (unsigned long)(n - CP_HDR_LEN));
     // cleaner 是**一次性进程**（服务一次就 exit），因此它继承的 stdout/stderr
     // 会随它退出而释放，不需要 SCM_RIGHTS 传递，也不需要主动断开：
     //   - 若 cleaner 常驻且持有 shell 的 stdout，adb shell 永不返回（实测 124 超时）
@@ -1005,9 +1055,6 @@ static int cleaner_exec(const char *hostpath, char **gargv, char **genv_cur) {
     //   `BIONIC: cleaner_exec FAIL`，且返回点在写之后、任何日志都打不出来。
     // ★fd 必须随消息一起发（SCM_RIGHTS）：cleaner 是兄弟进程，继承链上根本没有它们。
     //   实测代价：一次 sendmsg 与 write 同量级（都是单次内核调用），不需要额外往返。
-    int passfds[CP_MAX_FDS];
-    int npass = cp_collect_valid(genv_cur, passfds, CP_MAX_FDS);
-    // （目标号显式传递的实验已回退：见 docs/reports/2026-12-09-r8-target-fd-unresolved.md）
     static unsigned char ctrl[4096];
     unsigned long ctllen = 0;
     if (npass > 0) {

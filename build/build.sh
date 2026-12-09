@@ -13,6 +13,11 @@ set -euo pipefail
 NDK="${1:?用法: $0 <ndk根目录> [输出路径] [架构]}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$HERE")"
+# ★ Windows 的 clang 不认 MSYS 路径（/e/...）。在 MSYS/MinGW 下把源码路径转成 E:/... 形式。
+SRC_PATH="$ROOT/src/dsh_alpine.c"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) SRC_PATH="$(cygpath -m "$SRC_PATH")" ;;
+esac
 # 第三个参数是架构（允许把输出路径省略，只给架构）
 ARCH="aarch64"
 if [ "${3:-}" != "" ]; then
@@ -48,6 +53,9 @@ for c in "$ARCH-linux-android28-clang" "$ARCH-linux-android28-clang.cmd"; do
 done
 test -n "${CC:-}" || { echo "错误：$BIN 下找不到 $ARCH-linux-android28-clang" >&2; exit 1; }
 
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) OUT="$(cygpath -m "$OUT")" ;;
+esac
 mkdir -p "$(dirname "$OUT")"
 
 # x86_64 必须加 -mcmodel=large：默认小代码模型下 --image-base=0x2000000000
@@ -65,7 +73,7 @@ EXTRA=""
   -Wl,--image-base=0x2000000000 \
   -Wl,-z,max-page-size=0x20000 \
   -Wl,-s \
-  -o "$OUT" "$ROOT/src/dsh_alpine.c"
+  -o "$OUT" "$SRC_PATH"
 
 READELF="$(dirname "$CC")/llvm-readelf"
 [ -x "$READELF.exe" ] && READELF="$READELF.exe"

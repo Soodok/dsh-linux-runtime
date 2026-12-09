@@ -467,6 +467,112 @@ static int cleaner_probe_and_adopt(const char *pname, int plen) {
     return 0;
 }
 
+// ★freestanding 环境没有 strncmp/strchr（本文件只自带 memcpy/memset/strlen），
+//   这一小段协议代码自己实现，避免为两个函数引入 libc 依赖。
+static int cp_ncmp(const char *a, const char *b, int n) {
+    for (int i = 0; i < n; i++) {
+        if ((unsigned char)a[i] != (unsigned char)b[i]) return 1;
+        if (!a[i] || !b[i]) return 0;
+    }
+    return 0;
+}
+static const char *cp_chr(const char *s, int c) {
+    for (;; s++) {
+        if (*s == (char)c) return s;
+        if (!*s) return 0;
+    }
+}
+
+// ================= cleaner 协议：把 fd 送过 cleaner 边界（SCM_RIGHTS） =================
+//
+// ★为什么必须做（R8 根因，2026-12-08 定案）：
+//   bionic 程序由 cleaner 代跑（loader 自己的 seccomp filter 会让 linker64 死在第一个
+//   trap）。而 cleaner 是 loader **启动时就 fork 出来的兄弟进程**，调用方在 exec 前
+//   打开的 fd（init 注入的 ANDROID_SOCKET_tombstoned / _crash / _intercept 等）
+//   **从来没到过 cleaner**。
+//
+//   实测：桩进程建了 fd 9 并 setenv("ANDROID_SOCKET_tombstoned","9")，桩自己 exec 成
+//   toybox 时 /proc/self/fd 里 fd 9 还在；同一变量交给 tombstoned（bionic）后，
+//   它认的 fd 9 在 cleaner 里根本不存在 → android_get_control_socket 返回 -1
+//   → `failed to get socket from init` → SIGABRT。
+//
+// ★为什么不能靠「继承」：POSIX 的 fd 只在 fork/exec 的**父子**链上继承。cleaner 与
+//   请求方是兄弟，兄弟之间没有任何 fd 关系。要把 fd 给兄弟，只能用 SCM_RIGHTS。
+//
+// ★为什么不动文本协议：文本段（path/argv/env）保持原样，fd 走 control 数据。
+//   cleaner 侧要往哪个号上装 fd，由它自己扫同一个 env 数组得出（与发送侧同一套
+//   规则、同一个顺序），因此协议里不需要额外记 FDNUM。
+
+#define CP_MAX_FDS 16
+
+struct cp_iovec { void *base; unsigned long len; };
+struct cp_msghdr {
+    void *name; unsigned long namelen;
+    struct cp_iovec *iov; unsigned long iovlen;
+    void *control; unsigned long controllen;
+    int flags;
+};
+struct cp_cmsghdr { unsigned long len; int level; int type; };
+
+// 扫 env 得到「要装到哪些 fd 号」。发送侧与接收侧**必须用同一套规则与顺序**。
+//   ANDROID_SOCKET_<name>=<fd>   —— 与 Android init 的约定一致
+//   DSH_PASS_FDS=<n>[,<n>...]    —— 显式扩展（非 socket 的 fd）
+// validate=1 时额外确认 fd 在本进程里有效（发送侧用；接收侧还没有这些 fd，不能查）。
+static int cp_scan_wanted(char **env, int *out, int max) {
+    int n = 0;
+    if (!env) return 0;
+    for (int i = 0; env[i] && n < max; i++) {
+        const char *e = env[i];
+        const char *v = cp_chr(e, '=');
+        if (!v) continue;
+        if (cp_ncmp(e, "ANDROID_SOCKET_", 15) && cp_ncmp(e, "DSH_PASS_FDS", 12)) continue;
+        v++;
+        while (*v) {
+            while (*v == ',' || *v == ' ') v++;
+            if (*v < '0' || *v > '9') break;
+            int num = 0;
+            while (*v >= '0' && *v <= '9') { num = num * 10 + (*v - '0'); v++; if (num > 4096) break; }
+            if (num > 4096) continue;
+            int dup = 0;
+            for (int k = 0; k < n; k++) if (out[k] == num) dup = 1;
+            // ★内层也必须查边界：for 的 n<max 只在进入时判一次，
+            //   一条 ANDROID_SOCKET_x=9,10,11,... 能塞进远多于 max 个号，
+            //   越界写会踩坏调用方栈上的数组（实测 CLEANER_SEND_FDS n=30，上限 16）。
+            if (!dup && n < max) out[n++] = num;
+            if (*v != ',' && *v != ' ') break;
+        }
+    }
+    return n;
+}
+
+// 发送侧：只保留确实有效的 fd（已 close 的号不要传，否则 cleaner 侧 dup2 到垃圾）
+static int cp_collect_valid(char **env, int *out, int max) {
+    int cand[CP_MAX_FDS]; int nc = cp_scan_wanted(env, cand, CP_MAX_FDS);
+    int n = 0;
+    for (int i = 0; i < nc && n < max; i++) {
+        long okfd = raw6(SYS_fcntl /*fcntl*/, cand[i], 1 /*F_GETFD*/, 0, 0, 0, 0);
+        if (okfd < 0) continue;
+        out[n++] = cand[i];
+    }
+    return n;
+}
+
+// 接收侧：把收到的 fds 装到 want[] 指定的号上。返回装好的个数。
+static int cp_place_fds(int *want, int nwant, int *got, int ngot) {
+    int placed = 0;
+    for (int i = 0; i < ngot && i < nwant; i++) {
+        if (got[i] < 0) continue;
+        if (got[i] != want[i]) {
+            long r = raw6(SYS_dup2 /*dup2*/, got[i], want[i], 0, 0, 0, 0);
+            if (r < 0) { raw6(SYS_close, got[i], 0, 0, 0, 0, 0); continue; }
+            raw6(SYS_close, got[i], 0, 0, 0, 0, 0);
+        }
+        placed++;
+    }
+    for (int i = nwant; i < ngot; i++) if (got[i] >= 0) raw6(SYS_close, got[i], 0, 0, 0, 0, 0);
+    return placed;
+}
+
 // cleaner 侧：只服务**一次**请求然后退出。
 //   ★为什么不做常驻循环：cleaner 若常驻，它必然在整个容器生命周期里持有某些
 //   fd（哪怕只是 accept 用的 listen fd 或残留的 stdio 副本），adb shell 的管道
@@ -534,9 +640,31 @@ static void cleaner_loop(long lfd, int socklen) {
         // 简化判据：收到至少两个连续 NUL 且读到的最后一个字节是 NUL 就认为完整。
         long n = 0;
         int done = 0, nulrun = 0;
+        // ★用 recvmsg 而不是 read：fd 只能通过 control 数据（SCM_RIGHTS）传过来。
+        //   控制缓冲 16 个 fd：一个 Android 服务通常 1~3 个 socket，16 足够。
+        int gotfds[CP_MAX_FDS]; int ngot = 0;
+        static unsigned char ctrl[4096];
+        int wantfds[CP_MAX_FDS]; int nwant = 0;
         while (!done && n < (long)sizeof(buf) - 1) {
-            long r = raw6(SYS_read /*read*/, cfd, (long)(buf + n), sizeof(buf) - 1 - n, 0, 0, 0);
+            struct cp_iovec iov; iov.base = buf + n; iov.len = sizeof(buf) - 1 - n;
+            struct cp_msghdr mh; mh.name = 0; mh.namelen = 0; mh.iov = &iov; mh.iovlen = 1;
+            mh.control = ctrl; mh.controllen = sizeof(ctrl); mh.flags = 0;
+            long r = raw6(SYS_recvmsg /*recvmsg*/, cfd, (long)&mh, 0, 0, 0, 0);
             if (r <= 0) break;
+            // 从 control 里提取 SCM_RIGHTS 携带的 fd
+            if (ngot == 0 && mh.controllen > 0) {
+                unsigned long off = 0;
+                while (off + sizeof(struct cp_cmsghdr) <= mh.controllen) {
+                    struct cp_cmsghdr *ch = (struct cp_cmsghdr *)(ctrl + off);
+                    if (ch->len < sizeof(struct cp_cmsghdr) || off + ch->len > mh.controllen) break;
+                    if (ch->level == 1 /*SOL_SOCKET*/ && ch->type == 1 /*SCM_RIGHTS*/) {
+                        int cnt = (int)((ch->len - sizeof(struct cp_cmsghdr)) / sizeof(int));
+                        int *fp = (int *)(ctrl + off + sizeof(struct cp_cmsghdr));
+                        for (int q = 0; q < cnt && ngot < CP_MAX_FDS; q++) gotfds[ngot++] = fp[q];
+                    }
+                    off += (ch->len + sizeof(long) - 1) & ~(unsigned long)(sizeof(long) - 1);
+                }
+            }
             for (long k = n; k < n + r; k++) {
                 if (buf[k] == 0) { if (++nulrun >= 2 && k == n + r - 1) done = 1; }
                 else nulrun = 0;
@@ -602,6 +730,18 @@ static void cleaner_loop(long lfd, int socklen) {
         }
         // 请求方没带环境（老协议/空环境）就退回启动快照，保持兼容
         char **use_env = (ec > 0) ? ev : g_envp_for_cleaner;
+        // ★把 SCM_RIGHTS 收到的 fd 装到请求方指定的号上（ANDROID_SOCKET_* / DSH_PASS_FDS）。
+        //   必须在 exec 之前完成：exec 只保留 exec 那一刻已经在目标号上的 fd，
+        //   之后 dup2 就没机会了。这里也必须在 fork 之前对**cleaner 自己**先装好，
+        //   孙进程 exec 时直接继承。
+        nwant = cp_scan_wanted(use_env, wantfds, CP_MAX_FDS);
+        if (ngot > 0) {
+            int placed = cp_place_fds(wantfds, nwant, gotfds, ngot);
+            ldr_log2("CLEANER_FDS got=", ngot, " placed=", placed);
+        } else if (nwant > 0) {
+            // 请求要 fd 但一个都没收到：这是「协议两端都没升级」或「发送侧 fcntl 失败」。
+            ldr_log2("CLEANER_FDS WARN want=", nwant, " got=0", 0);
+        }
         // ★不能在 cleaner 自己身上 exec：cleaner 与请求方是兄弟进程（同父 = 最初的
         //   loader，现已变成 sh），请求方无法 wait4 一个兄弟 → ECHILD(-10)。
         //   正确做法：cleaner fork 出孙进程去 exec（孙进程继承 cleaner 的无 filter
@@ -816,7 +956,31 @@ static int cleaner_exec(const char *hostpath, char **gargv, char **genv_cur) {
     //   原代码 `if (wr != n) return -1` 在消息变大后立刻变成静默失败：
     //   容器里 180 个环境变量拼进 8KB 时必现，症状是莫须有的
     //   `BIONIC: cleaner_exec FAIL`，且返回点在写之后、任何日志都打不出来。
-    long wr = raw6(SYS_write /*write*/, fd, (long)msg, n, 0, 0, 0);
+    // ★fd 必须随消息一起发（SCM_RIGHTS）：cleaner 是兄弟进程，继承链上根本没有它们。
+    //   实测代价：一次 sendmsg 与 write 同量级（都是单次内核调用），不需要额外往返。
+    int passfds[CP_MAX_FDS];
+    int npass = cp_collect_valid(genv_cur, passfds, CP_MAX_FDS);
+    static unsigned char ctrl[4096];
+    unsigned long ctllen = 0;
+    if (npass > 0) {
+        struct cp_cmsghdr *ch = (struct cp_cmsghdr *)ctrl;
+        ch->len = sizeof(struct cp_cmsghdr) + (unsigned long)npass * sizeof(int);
+        ch->level = 1 /*SOL_SOCKET*/;
+        ch->type = 1 /*SCM_RIGHTS*/;
+        int *fp = (int *)(ctrl + sizeof(struct cp_cmsghdr));
+        for (int q = 0; q < npass; q++) fp[q] = passfds[q];
+        ctllen = (ch->len + sizeof(long) - 1) & ~(unsigned long)(sizeof(long) - 1);
+        // ★用 ldr_log1 而不是 ldr_log2：ldr_log2(tag, v1, "", 0) 会把 v2 的 "0" 也拼上，
+        //   npass=3 打成 "30"，看起来像「上限 16 却传了 30 个」，误导了一轮排查。
+        ldr_log1("CLEANER_SEND_FDS n=", npass, 10);
+    } else {
+        ctllen = 0;
+    }
+    struct cp_iovec iov; iov.base = msg; iov.len = n;
+    struct cp_msghdr mh; mh.name = 0; mh.namelen = 0; mh.iov = &iov; mh.iovlen = 1;
+    mh.control = (npass > 0) ? ctrl : 0; mh.controllen = ctllen; mh.flags = 0;
+    long wr = raw6(SYS_sendmsg /*sendmsg*/, fd, (long)&mh, 0, 0, 0, 0);
+    // 短写兜底：剩余字节走普通 write（fd 只在第一段跟着走，不需要重复发）
     while (wr >= 0 && wr < n) {
         long w2 = raw6(SYS_write, fd, (long)(msg + wr), n - wr, 0, 0, 0);
         if (w2 <= 0) break;

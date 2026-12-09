@@ -557,16 +557,53 @@ static int cp_collect_valid(char **env, int *out, int max) {
     return n;
 }
 
+// 从消息内找 DSHFDWANT 行：期望格式 <path>\0...\0DSHFDWANT=<n>[,<n>]\0...
+// 返回解析出的个数；找不到返回 -1（调用方退回扫 env）。
+//
+// ★为什么要显式带：cleaner 看到的是它**自己**的环境变量，不是请求方的。
+//   让两侧各自扫 env 来对齐 fd 号码，前提就错了（实测发送侧 5、接收侧 23）。
+static int cp_want_from_msg(char *buf, long n, int *out, int max) {
+    const char *tag = "DSHFDWANT=";
+    long tl = 10;
+    for (long i = 0; i + tl < n; i++) {
+        int hit = 1;
+        for (long k = 0; k < tl; k++) if (buf[i + k] != tag[k]) { hit = 0; break; }
+        if (!hit) continue;
+        // 必须是行首（buf 起点或前一个字节是 NUL）
+        if (i != 0 && buf[i - 1] != 0) continue;
+        const char *v = buf + i + tl;
+        int cnt = 0;
+        while (v < buf + n) {
+            while (*v == ',' || *v == ' ') v++;
+            if (*v < '0' || *v > '9') break;
+            int num = 0;
+            while (*v >= '0' && *v <= '9') { num = num * 10 + (*v - '0'); v++; if (num > 4096) break; }
+            if (num > 4096) continue;
+            if (cnt < max) out[cnt++] = num;
+            if (*v != ',' && *v != ' ') break;
+        }
+        return cnt;
+    }
+    return -1;
+}
+
 // 接收侧：把收到的 fds 装到 want[] 指定的号上。返回装好的个数。
 static int cp_place_fds(int *want, int nwant, int *got, int ngot) {
     int placed = 0;
     for (int i = 0; i < ngot && i < nwant; i++) {
         if (got[i] < 0) continue;
-        if (got[i] != want[i]) {
-            long r = raw6(SYS_dup2 /*dup2*/, got[i], want[i], 0, 0, 0, 0);
+        int target = want[i];
+        if (got[i] != target) {
+            long r = raw6(SYS_dup2 /*dup2*/, got[i], target, 0, 0, 0, 0);
             if (r < 0) { raw6(SYS_close, got[i], 0, 0, 0, 0, 0); continue; }
             raw6(SYS_close, got[i], 0, 0, 0, 0, 0);
         }
+        // ★SCM_RIGHTS 收到的 fd 一律带 FD_CLOEXEC（Linux 规定），必须显式清掉
+        //   否则 execve 那一刻被内核自动关闭，bionic 程序拿到的号是空的 ——
+        //   症状就是 fcntl(fd,F_GETFD) 返回 -1（实测 SOCKPROBE_FDVALID rc=-1）。
+        //   ★注意：dup2(oldfd, oldfd) 是 no-op，POSIX 明确不改变任何标志，
+        //   所以当 got[i] == want[i] 时必须靠 F_SETFD 清，不能指望 dup2。
+        raw6(SYS_fcntl /*fcntl*/, target, 2 /*F_SETFD*/, 0, 0, 0, 0);
         placed++;
     }
     for (int i = nwant; i < ngot; i++) if (got[i] >= 0) raw6(SYS_close, got[i], 0, 0, 0, 0, 0);
@@ -734,9 +771,19 @@ static void cleaner_loop(long lfd, int socklen) {
         //   必须在 exec 之前完成：exec 只保留 exec 那一刻已经在目标号上的 fd，
         //   之后 dup2 就没机会了。这里也必须在 fork 之前对**cleaner 自己**先装好，
         //   孙进程 exec 时直接继承。
-        nwant = cp_scan_wanted(use_env, wantfds, CP_MAX_FDS);
+        // ★目标号由**发送侧显式带过来**，不再靠双方各自扫 env 推断。
+        //   为什么必须改：两侧扫描同一条环境，结果竟然不同（实测发送侧要装 fd 5、
+        //   接收侧算出 23）——因为 cleaner 看到的是它**自己**的 env（含它自己的
+        //   ANDROID_SOCKET_* 条目），不是请求方的。靠「扫同一个 env」来对齐号码
+        //   这个前提本身就是错的。
+        //   新做法：消息里带一行 DSHFDWANT=<n>[,...]，接收侧直接照它装。
+        //   没有这一行（老协议）时退回扫 env，保持向后兼容。
+        nwant = cp_want_from_msg(buf, n, wantfds, CP_MAX_FDS);
+        if (nwant < 0) nwant = cp_scan_wanted(use_env, wantfds, CP_MAX_FDS);
         if (ngot > 0) {
+            for (int q = 0; q < ngot; q++) ldr_log2("CLEANER_GOT fd=", gotfds[q], " want=", (q < nwant) ? wantfds[q] : -1);
             int placed = cp_place_fds(wantfds, nwant, gotfds, ngot);
+            for (int q = 0; q < nwant; q++) ldr_log2("CLEANER_AFTER fd=", wantfds[q], " getfd=", (int)raw6(SYS_fcntl, wantfds[q], 1, 0, 0, 0, 0));
             ldr_log2("CLEANER_FDS got=", ngot, " placed=", placed);
         } else if (nwant > 0) {
             // 请求要 fd 但一个都没收到：这是「协议两端都没升级」或「发送侧 fcntl 失败」。
@@ -960,6 +1007,7 @@ static int cleaner_exec(const char *hostpath, char **gargv, char **genv_cur) {
     //   实测代价：一次 sendmsg 与 write 同量级（都是单次内核调用），不需要额外往返。
     int passfds[CP_MAX_FDS];
     int npass = cp_collect_valid(genv_cur, passfds, CP_MAX_FDS);
+    // （目标号显式传递的实验已回退：见 docs/reports/2026-12-09-r8-target-fd-unresolved.md）
     static unsigned char ctrl[4096];
     unsigned long ctllen = 0;
     if (npass > 0) {

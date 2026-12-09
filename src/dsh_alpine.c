@@ -583,7 +583,16 @@ static void cp_hdr_write(char *m, unsigned long payload_len) {
 
 static long cp_hdr_payload_len(const char *m) {
     if (m[0] != 0x44 || m[1] != 0x41 || m[2] != 2) return -1;
-    return (long)m[4] | ((long)m[5] << 8) | ((long)m[6] << 16) | ((long)m[7] << 24);
+    // ★必须强转 unsigned char 再移位：char 在 x86_64 上是有符号的，
+    //   直接 (long)m[4] 会做符号扩展 —— 低字节 0x8E 被当成 -114，
+    //   整个长度算出来是负数（实测 payload_len=2190 读成 -122）。
+    //   这是本轮「三 fd 场景失败、单 fd 正常」的真因：单 fd 的消息短，
+    //   低字节 < 0x80 不触发符号扩展，恰好蒙对。
+    unsigned char b4 = (unsigned char)m[4];
+    unsigned char b5 = (unsigned char)m[5];
+    unsigned char b6 = (unsigned char)m[6];
+    unsigned char b7 = (unsigned char)m[7];
+    return (long)b4 | ((long)b5 << 8) | ((long)b6 << 16) | ((long)b7 << 24);
 }
 
 // 从消息内找 DSHFDWANT 行：期望格式 <path>\0...\0DSHFDWANT=<n>[,<n>]\0...
@@ -732,7 +741,10 @@ static void cleaner_loop(long lfd, int socklen) {
             n += r;
             if (need_total < 0 && n >= CP_HDR_LEN) {
                 long pl = cp_hdr_payload_len(buf);
-                if (pl < 0) { done = 1; n = 0; break; }   // 头部非法：当作空请求
+                if (pl < 0) {
+                    // 头部非法：当作空请求（探活连接会走到这里，不打印避免刷屏）
+                    done = 1; n = 0; break;
+                }
                 need_total = CP_HDR_LEN + pl;
                 if (need_total > (long)sizeof(buf) - 1) { done = 1; n = 0; break; }
             }
@@ -740,9 +752,11 @@ static void cleaner_loop(long lfd, int socklen) {
         }
         // 空请求（客户端 connect 后立刻 close 的探活连接）绝不能退出。
         // 旧实现这里 exit_group(0)，一个探活连接就能把常驻 cleaner 杀掉。
+        ldr_log2("CLOOP_RECV n=", n, " ngot=", ngot);
         if (n <= 0) { raw6(SYS_close /*close*/, cfd, 0, 0, 0, 0, 0); continue; }
         // 去掉头部，把 buf 指向负载，后面按旧分段规则解析
         long plen2 = cp_hdr_payload_len(buf);
+        ldr_log1("CLOOP_HDR payload_len=", plen2, 10);
         if (plen2 < 0) { raw6(SYS_close /*close*/, cfd, 0, 0, 0, 0, 0); continue; }
         for (long k = 0; k < plen2; k++) buf[k] = buf[CP_HDR_LEN + k];
         n = plen2;
@@ -1071,6 +1085,7 @@ static int cleaner_exec(const char *hostpath, char **gargv, char **genv_cur) {
     } else {
         ctllen = 0;
     }
+    ldr_log2("CLEANER_SENDLEN n=", n, " npass=", npass);
     struct cp_iovec iov; iov.base = msg; iov.len = n;
     struct cp_msghdr mh; mh.name = 0; mh.namelen = 0; mh.iov = &iov; mh.iovlen = 1;
     mh.control = (npass > 0) ? ctrl : 0; mh.controllen = ctllen; mh.flags = 0;
@@ -1084,14 +1099,26 @@ static int cleaner_exec(const char *hostpath, char **gargv, char **genv_cur) {
     // ★这里绝不能 close：还要在本 fd 上读回执。曾在此处 close，导致下面 read
     //   拿 EBADF(-9)，于是误判失败并返回 ENOENT → sh 报 "not found"、RC=127，
     //   而实际上 bionic 程序已经跑完、GPU 输出全都拿到了。
-    if (wr != n) { raw6(SYS_close, fd, 0, 0, 0, 0, 0); return -1; }
+    if (wr != n) {
+        ldr_log2("CLEANER_SEND_SHORT wr=", wr, " n=", n);
+        raw6(SYS_close, fd, 0, 0, 0, 0, 0);
+        return -1;
+    }
     // 读回执（阻塞直到 cleaner 的孙进程结束）
     unsigned char st = 126;
     for (;;) {
         long r = raw6(SYS_read /*read*/, fd, (long)&st, 1, 0, 0, 0);
         if (r == 1) break;
-        if (r < 0 && r != -4 /*EINTR*/) { raw6(SYS_close, fd, 0, 0, 0, 0, 0); return -1; }
-        if (r == 0) { raw6(SYS_close, fd, 0, 0, 0, 0, 0); return -1; }
+        if (r < 0 && r != -4 /*EINTR*/) {
+            ldr_log2("CLEANER_ACK_FAIL rc=", r, " npass=", npass);
+            raw6(SYS_close, fd, 0, 0, 0, 0, 0);
+            return -1;
+        }
+        if (r == 0) {
+            ldr_log1("CLEANER_ACK_EOF npass=", npass, 10);
+            raw6(SYS_close, fd, 0, 0, 0, 0, 0);
+            return -1;
+        }
     }
     raw6(SYS_close /*close*/, fd, 0, 0, 0, 0, 0);
     return (int)st;

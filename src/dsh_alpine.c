@@ -174,6 +174,7 @@ static void ldr_log1(const char *tag, long v, int base) {
     b[k++] = (char)10;
     raw6(SYS_write, 2, (long)b, k, 0, 0, 0);
 }
+static int g_dbg; /* tentative definition；真正的赋值在 ldr_main 里 */
 static void ldr_log2(const char *tag, long v1, const char *mid, long v2) {
     char b[160]; int k = 0;
     while (*tag && k < 60) b[k++] = *tag++;
@@ -752,7 +753,9 @@ static void cleaner_loop(long lfd, int socklen) {
         }
         // 空请求（客户端 connect 后立刻 close 的探活连接）绝不能退出。
         // 旧实现这里 exit_group(0)，一个探活连接就能把常驻 cleaner 杀掉。
-        ldr_log2("CLOOP_RECV n=", n, " ngot=", ngot);
+        // 前向声明：CLOOP 日志受 DSH_ALPINE_DEBUG 控制（见 ldr_main 里的 g_dbg 赋值）。
+        // 默认静默——每跑一次 guest 都往 stderr 打这行，会污染调用方的脚本输出。
+        if (g_dbg) ldr_log2("CLOOP_RECV n=", n, " ngot=", ngot);
         if (n <= 0) { raw6(SYS_close /*close*/, cfd, 0, 0, 0, 0, 0); continue; }
         // 去掉头部，把 buf 指向负载，后面按旧分段规则解析
         long plen2 = cp_hdr_payload_len(buf);

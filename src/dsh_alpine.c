@@ -633,7 +633,13 @@ static int cp_place_fds(int *want, int nwant, int *got, int ngot) {
         if (got[i] < 0) continue;
         int target = want[i];
         if (got[i] != target) {
+#ifdef SYS_dup2
             long r = raw6(SYS_dup2 /*dup2*/, got[i], target, 0, 0, 0, 0);
+#else
+            /* aarch64 通用 ABI 没有 dup2（只有 dup3）；此处保证 got[i] != target，
+               dup3(old,new,0) 与 dup2 等价（不设 O_CLOEXEC）。 */
+            long r = raw6(SYS_dup3, got[i], target, 0, 0, 0, 0);
+#endif
             if (r < 0) { raw6(SYS_close, got[i], 0, 0, 0, 0, 0); continue; }
             raw6(SYS_close, got[i], 0, 0, 0, 0, 0);
         }
@@ -2874,10 +2880,16 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     // R60：任何会改动目录结构的调用都可能让缓存里的「不是链接」失效
     //   （最典型：先 open 到一个不存在的路径 → 随后 mkdir 建出来 → 再 open）。
     //   宁可整体清空：这些调用本来就比 open/stat 少几个数量级。
-    if (nr == SYS_unlink || nr == SYS_unlinkat || nr == SYS_rename || nr == SYS_renameat ||
-        nr == SYS_renameat2 || nr == SYS_mkdir || nr == SYS_mkdirat ||
-        nr == SYS_rmdir || nr == SYS_link || nr == SYS_linkat ||
-        nr == SYS_symlink || nr == SYS_symlinkat || nr == SYS_mknod || nr == SYS_mknodat) {
+    if (nr == SYS_unlinkat || nr == SYS_renameat ||
+        nr == SYS_renameat2 || nr == SYS_mkdirat ||
+        nr == SYS_linkat || nr == SYS_symlinkat || nr == SYS_mknodat
+#if defined(DSH_ARCH_X86_64)
+        /* aarch64 通用 ABI 没有这批老式系统调用号（musl 那边走 *at 形态），
+           只在 x86_64 上编译，否则 SYS_unlink 等标识符根本不存在。 */
+        || nr == SYS_unlink || nr == SYS_rename || nr == SYS_mkdir || nr == SYS_rmdir ||
+        nr == SYS_link || nr == SYS_symlink || nr == SYS_mknod
+#endif
+    ) {
         cache_drop();
     }
 

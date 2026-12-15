@@ -56,6 +56,14 @@ NEEDED = [
     #   看起来像 socket 路径写错或权限问题，实际是路径没翻译。X11（Xvfb）同样
     #   卡在这一条 —— 之前记成「SELinux 禁 link()」，那只是另一个独立限制。
     "bind",
+    # ★进程隔离（2026-12-15）：只允许操作容器 guest 进程，宿主 pid 一律拒绝。
+    #   实测旧树放行 → ptrace(PTRACE_SEIZE, 宿主 node)=0、kill -0/TERM 宿主成功、
+    #   可读宿主 /proc/<pid>/environ 拿 DSH_BRIDGE_TOKEN。
+    "kill", "tkill", "tgkill", "pidfd_send_signal", "pidfd_open", "pidfd_getfd",
+    "rt_sigqueueinfo", "rt_tgsigqueueinfo", "ptrace",
+    "process_vm_readv", "process_vm_writev",
+    # fchdir：实测 open("/proc") + fchdir 后 ../etc/hosts 读到宿主文件。
+    "fchdir",
 ]
 
 # ★x86_64 独有的「老式」路径 syscall。
@@ -355,10 +363,7 @@ def main():
         label('NX_' + n)
         jmp('JEQ', n, 'ACT_' + n, 'LEFT_' + n)
         label('ACT_' + n)
-        if n in DIRFD:
-            stmt('BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0)')
-            jmp('JEQ', '0xFFFFFF9C', 'TRAP', 'ALLOW')
-        elif n == 'clone':
+        if n == 'clone':
             ja('CLONE_CHK')
         else:
             ja('TRAP')
@@ -441,7 +446,8 @@ def main():
     #   2026-11-07 补 lchown/utimes/mknod 时踩过：只把它们加进 LEGACY_PATH_A0
     #   （handler 分派用的集合）而没加进 LEGACY_X86_64（真正决定 TRAP 的集合），
     #   生成器静默输出 213 条、一条没多，看起来「成功」。所以这里必须验。
-    must = ['openat', 'execve', 'symlinkat', 'fchownat', 'chdir', 'getcwd']
+    must = ['openat', 'execve', 'symlinkat', 'fchownat', 'chdir', 'getcwd',
+            'kill', 'tgkill', 'ptrace', 'process_vm_readv', 'pidfd_open', 'fchdir']
     if arch == 'x86_64':
         must += ['symlink', 'lchown', 'utimes', 'mknod', 'open', 'stat', 'pipe',
                  'accept', 'epoll_create', 'eventfd', 'inotify_init', 'signalfd']

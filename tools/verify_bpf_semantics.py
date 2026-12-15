@@ -5,7 +5,8 @@
 用法: python verify_bpf_semantics.py <bpf_tree.inc> [aarch64|x86_64]
 
 模拟内核 cBPF 逐条执行生成出来的过滤器，验证：
-  - 13 个 dirfd 类 syscall：arg0==AT_FDCWD 时 TRAP，其他 fd 时 ALLOW
+  - 全部 dirfd 类 syscall：无论 arg0 是 AT_FDCWD 还是目录 fd，一律 TRAP
+    （2026-12-15 加固：旧规则放行 fd 形态，guest 可用目录 fd + ../ 逃出 rootfs）
   - 其余登记 syscall：必须 TRAP
   - clone：只有 vfork 形状（x1 低/高 32 位都为 0 且 flags 含 CLONE_VFORK）才 TRAP
   - 未登记的 syscall：必须 ALLOW
@@ -140,8 +141,8 @@ def main():
             r2 = simulate(ins, v, 0x10, arch=arch)
             if r1 != 'TRAP':
                 fails.append('%s nr=%d arg0=AT_FDCWD -> %s (want TRAP)' % (nm, v, r1))
-            if r2 != 'ALLOW':
-                fails.append('%s nr=%d arg0=fd -> %s (want ALLOW)' % (nm, v, r2))
+            if r2 != 'TRAP':
+                fails.append('%s nr=%d arg0=fd -> %s (want TRAP)' % (nm, v, r2))
         elif nm == 'clone':
             a = simulate(ins, v, 0x4111, 0, 0, arch=arch)
             if a != 'TRAP':

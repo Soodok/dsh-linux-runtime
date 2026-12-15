@@ -3900,8 +3900,8 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         const char *op = (const char *)r[0];
         const char *np = (const char *)r[1];
         char g_ren_op[PATH_MAX], g_ren_np[PATH_MAX];
-        if (op) { int g = guest_abs_path(-100, op, g_ren_op); if (g != 0 && g != -1) { r[0] = (unsigned long long)(long)-EACCES; return; } if (g == 0) op = g_ren_op; }
-        if (np) { int g = guest_abs_path(-100, np, g_ren_np); if (g != 0 && g != -1) { r[0] = (unsigned long long)(long)-EACCES; return; } if (g == 0) np = g_ren_np; }
+        if (op) { int g = guest_abs_path(-100, op, g_ren_op); if (g != 0) { r[0] = (unsigned long long)(long)-EACCES; return; } op = g_ren_op; }
+        if (np) { int g = guest_abs_path(-100, np, g_ren_np); if (g != 0) { r[0] = (unsigned long long)(long)-EACCES; return; } np = g_ren_np; }
         if (!op || op[0] != '/' || !np || np[0] != '/') {
             // 同上面那条：必须就地转发，`break` 会落到 default 用截断的 a0。
             //
@@ -4723,10 +4723,11 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         char b[PATH_MAX], hb[PATH_MAX], tb[PATH_MAX];   // 独立缓冲，见下方说明
         const char *tp = (const char *)r[0];
         char g_abs_new[PATH_MAX];
-        if (newp) {
+        if (!newp) { r[0] = (unsigned long long)(long)-EFAULT; return; }
+        {
             int ng = guest_abs_path((long)(int)(unsigned int)a1, newp, g_abs_new);
-            if (ng == 2 || ng < 0) { r[0] = (unsigned long long)(long)-EACCES; return; }
-            if (ng == 0) { newp = g_abs_new; a1 = -100; }
+            if (ng != 0) { r[0] = (unsigned long long)(long)-EACCES; return; }
+            newp = g_abs_new; a1 = -100;
         }
         if (ldr_rel_target(newp, tp, tb)) tp = tb;
         if ((long)(int)(unsigned int)a1 == -100 && newp && newp[0] == '/') {
@@ -4744,9 +4745,8 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)tp, g_rootfs_fd, (long)b, 0, 0, 0);
             return;
         }
-        // 相对 linkpath：由内核按 cwd 解析，但目标该不该相对化仍要判一次
-        // （guest cwd 与度 rel 目标是相对关系，绝对目标仍会落到宿主根）。
-        r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)tp, (long)a1, (long)a2, (long)a3, (long)a4, (long)a5);
+        // 已规范化：newp 是 guest 绝对路径（a1=-100）；绝不能再传原始 a2。
+        r[0] = (unsigned long long)raw6(SYS_symlinkat, (long)tp, (long)a1, (long)newp, (long)a3, (long)a4, (long)a5);
         return;
     }
     // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
@@ -4754,6 +4754,17 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         const char *op = (const char *)a1;
         const char *np = (const char *)a3;
         int nf = (long)(int)(unsigned int)a2;
+        char g_lk_op[PATH_MAX], g_lk_np[PATH_MAX];
+        if (op && op[0]) {
+            int g = guest_abs_path(a0, op, g_lk_op);
+            if (g != 0) { r[0] = (unsigned long long)(long)-EACCES; return; }
+            op = g_lk_op; a0 = -100;
+        }
+        if (np && np[0]) {
+            int g = guest_abs_path(nf, np, g_lk_np);
+            if (g != 0) { r[0] = (unsigned long long)(long)-EACCES; return; }
+            np = g_lk_np; nf = -100; a2 = -100;
+        }
         // ★两个路径必须用**各自独立**的缓冲：共用一个 hb 时，第二个 bind_map
         //   会把第一个的结果覆盖掉，于是 rename/link 变成「自己改自己」→ ENOENT。
         //   （实测症状：mv /dsh/.t1 /dsh/.t2 报 can't rename: No such file）
@@ -4851,6 +4862,17 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         const char *op = (const char *)a1;
         const char *np = (const char *)a3;
         int nf = (long)(int)(unsigned int)a2;
+        char g_rn_op[PATH_MAX], g_rn_np[PATH_MAX];
+        if (op && op[0]) {
+            int g = guest_abs_path(a0, op, g_rn_op);
+            if (g != 0) { r[0] = (unsigned long long)(long)-EACCES; return; }
+            op = g_rn_op; a0 = -100;
+        }
+        if (np && np[0]) {
+            int g = guest_abs_path(nf, np, g_rn_np);
+            if (g != 0) { r[0] = (unsigned long long)(long)-EACCES; return; }
+            np = g_rn_np; nf = -100; a2 = -100;
+        }
         // ★两个路径必须用各自独立的缓冲（详见 linkat 处注释）：
         //   共用一个缓冲时第二个 bind_map 会覆盖第一个，rename 退化成 self-rename。
         char ob[PATH_MAX], nbuf[PATH_MAX], oh[PATH_MAX], nh[PATH_MAX];

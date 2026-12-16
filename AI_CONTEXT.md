@@ -805,3 +805,17 @@ Android WebView 把竖直拖动当滚动手势，手指一动就发 `pointercanc
 `dist/dsh-linux-runtime-0.1.27-debug.apk` 同值（72589984 字节）；`versionName=0.1.27`、
 `versionCode=28`。→ 手机上跑的就是本轮产物。
 界面层（长按拖选手感、操作条位置）尚未在真机目视确认，仍以模拟器证据为准。
+
+## 2026-12-16 · AGPL-3.0 换证与 v0.1.28 release
+
+- 用户请求：将本仓库许可改为 AGPL-3.0、发布 release、修改 MD。
+- 许可文件：LICENSE 换 GNU AGPL-3.0-only 全文 34523 B；LICENSE-NOTICE.txt、LICENSE.zh-CN.md、NOTICE、README.md、CONTRIBUTING.md 全部改为 AGPL-3.0-only 表述（替换原专有许可条款）；APK 构建脚本 stageLegalAssets 继续把 LICENSE→AGPL-3.0.txt、LICENSE-NOTICE.txt、NOTICE 打入 assets/licenses。
+- 版本 0.1.28 / versionCode 29（android/app/build.gradle.kts），McpProtocol.SERVER_VERSION 由 0.1.21 同步为 0.1.28。
+- 文档：README.md 增加下载段与 Releases 链接；docs/android-app.md 版本改 0.1.28/29、加下载段、MCP 通知权限说明改为「首次启动 MCP 服务时显式请求通知权限…运行中重开对话框有『通知已关闭·去设置』」；docs/README.md 补 android-app.md 索引；AI_CONTEXT.md 第 31 行「采用专有许可」改为 AGPL-3.0-only 并注明历史版本曾专有。
+- 构建与验证：`gradle -p android --offline :app:assembleDebug :app:testDebugUnitTest` BUILD SUCCESSFUL；JVM tests=36 failures=0 errors=0 skipped=2；ApkContentsTest.ps1、MainActivityCompactModeTest.ps1、TerminalPaneToolbarTest.ps1 通过。APK 内 loader 为新产物：arm64 66152 B、x86_64 87288 B，含 DSH_RCACHE/WANTFD/CLEANER_SEND_FDS；licenses 三文件与仓库一致。
+- 产物：`dist/dsh-linux-runtime-0.1.28-debug.apk` 72612520 B，sha256 77f8408134512c04459d6b95847d9943bf3b2bcf15a1fa759eff647a7fc2bd98；`dist/SHA256SUMS.txt` 追加该行，sha256sum -c 6 条全 OK。
+- 模拟器：AVD dsh36（Android 16 x86_64）安装 0.1.28 成功（versionCode=29 versionName=0.1.28），冷启动 MainActivity 到 topResumed，进程存活，logcat 无 crash。
+- Git：提交 76573c7「legal: relicense to AGPL-3.0-only and prepare 0.1.28 release」；feature/mcp-termux 与 main 均推送至 76573c7（本地 tag v0.1.28，remote tag v0.1.28 指向 76573c7）。
+- Release：GitHub Release v0.1.28（id 484726319）已建，资产 dsh-linux-runtime-0.1.28-debug.apk（72612520 B，API digest sha256:77f84081… 与本地一致）与 SHA256SUMS.txt（606 B，sha256 bc74dfa6…）；仓库 description 更新为 "DSH Mobile Linux container runtime for Android (seccomp + hand-written ELF loader, no root required)"，GitHub 识别 license 为 AGPL-3.0。
+- 未核：通过 release 下载链接完整回读 APK（下载限速，600s 内仅拉 11.5 MB 后中断；以 GitHub API digest 对账代替）。
+

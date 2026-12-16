@@ -115,6 +115,14 @@ static long loader_probe(const char *gpath);
 static long resolve_in_rootfs(const char *in, char *out);
 static int guest_abs_path(long dfd, const char *path, char *out);
 static int guest_resolve_follow(const char *in, char *out, int follow_last);
+// open 的 O_NOFOLLOW 与 struct stat::st_mode 偏移是架构相关的（asm-generic vs x86_64）
+#if defined(DSH_ARCH_AARCH64)
+#define LDR_O_NOFOLLOW  0x8000      /* 0100000 */
+#define LDR_ST_MODE_OFF 16          /* st_dev, st_ino, st_mode */
+#else
+#define LDR_O_NOFOLLOW  0x20000     /* 0400000 */
+#define LDR_ST_MODE_OFF 24          /* st_dev, st_ino, st_nlink(8), st_mode */
+#endif
 
 static int is_proc_self_exe(const char *p);
 long loader_preload(const char *gpath, char **gargv, char **genvp, int full);
@@ -1610,6 +1618,15 @@ static int map_seg_file(long fd, unsigned long target_base, const Elf64_Phdr *ph
         long got = raw6(SYS_pread64, fd, (long)(target_base + vaddr),
                         (long)filesz, (long)off, 0, 0);
         if (got != (long)filesz) return -1;
+        // ★保留区是 anon **RW**（不可执行）。代码段走到这条慢路径时（段末页越过 EOF：
+        //   只有 .text + .bss、没有 .data 的静态程序就是这样），pread 进来的代码不可执行，
+        //   跳到 entry 即 SIGSEGV（2026-12-16 ldr_bench 无 .data 变体实测）。
+        //   只对可执行段（PF_X）补 RWX：数据段（busybox / ld-musl 的 RW 段都走慢路径）
+        //   保持 anon RW 即可，省一次 mprotect，也不把数据页变成可执行。
+        if (ph->p_flags & 1 /*PF_X*/) {
+            long pr = raw6(SYS_mprotect, (long)map_addr, (long)file_len, 7 /*RWX*/, 0, 0, 0);
+            if (pr < 0 && pr > -4096) return -1;
+        }
     }
     return 0;
 }
@@ -1953,6 +1970,8 @@ static int host_to_guest(char *buf, int rv) {
         for (int k = 0; k < g_rootfs_host_len; k++) {
             if (buf[k] != g_rootfs_host[k]) { match = 0; break; }
         }
+        // 前缀必须落在路径边界上（/x/alpine 不匹配 /x/alpine2）
+        if (match && buf[g_rootfs_host_len] != 0 && buf[g_rootfs_host_len] != (char)47) match = 0;
         if (match) {
             const char *rest = buf + g_rootfs_host_len;
             if (*rest == 0) { buf[0] = (char)47; buf[1] = 0; return 1; }
@@ -2323,20 +2342,21 @@ static int guest_resolve_follow(const char *in, char *out, int follow_last) {
         relp[0] = (char)46;
         if (cl >= PATH_MAX - 1) return -1;
         for (int k = 0; k <= cl; k++) relp[k + 1] = cand[k];
-        char tgt[PATH_MAX + 2];
-        long tn = raw6(SYS_readlinkat, g_rootfs_fd, (long)relp, (long)tgt, PATH_MAX, 0, 0);
-        if (tn > 0) {
-            tgt[tn] = 0;
-            int is_last = 1;
+        int is_last = 1;
+        {
             const char *q = rest;
             while (*q == (char)47) q++;
             if (*q) is_last = 0;
-            if (is_last && !follow_last) {
-                int k = 0; while (cand[k] && k < PATH_MAX - 1) { res[k] = cand[k]; k++; }
-                res[k] = 0; rl = k;
-                rem[0] = 0;
-                break;
-            }
+        }
+        // 末段不跟随时，它是不是符号链接都原样保留 → 那次 readlinkat 的结果用不上，
+        //   直接省掉（lstat / readlink / unlink / mkdir 每次少一个 syscall，
+        //   2026-12-16 ldr_bench：每段 readlinkat ≈ 0.35µs）。
+        long tn = -22 /*EINVAL：当作「不是符号链接」*/;
+        char tgt[PATH_MAX + 2];
+        if (!(is_last && !follow_last))
+            tn = raw6(SYS_readlinkat, g_rootfs_fd, (long)relp, (long)tgt, PATH_MAX, 0, 0);
+        if (tn > 0) {
+            tgt[tn] = 0;
             if (++hops > 40) return -2;
             char newrem[PATH_MAX * 2];
             int nn = 0;
@@ -2377,6 +2397,36 @@ static int guest_resolve_follow(const char *in, char *out, int follow_last) {
     if (rl >= PATH_MAX) return -1;
     for (int k = 0; k <= rl; k++) out[k] = res[k];
     return 0;
+}
+
+// 末段 NOFOLLOW 试探（probe）的配套：
+//   open / stat 跟随末段时，先按「末段不跟随」解析并给真正的 syscall 加 NOFOLLOW，
+//   末段不是符号链接（绝大多数情况）就一次完成，省掉末段那次 readlinkat；
+//   是符号链接时内核会明确告诉我们（openat → -ELOOP；fstatat → S_IFLNK），
+//   再调本函数按完整跟随语义重新解析 guest 路径 gpath → rootfs 相对路径 rel 重做。
+//   中间段始终逐段解析，安全语义不变。返回 0，或 -ELOOP（链接层数过多）。
+static int ldr_probe_reresolve(const char *gpath, char *rel) {
+    char t[PATH_MAX];
+    int rr = guest_resolve_follow(gpath, t, 1);
+    if (rr == -2) return -ELOOP;
+    if (rr == 0) make_rel(rel, t); else make_rel(rel, gpath);
+    return 0;
+}
+// openat 试探的「末段可能是符号链接」信号：O_NOFOLLOW 打到符号链接通常是 -ELOOP，
+//   但带 O_DIRECTORY 时内核先做目录检查、报 -ENOTDIR（`ls dl/`、opendir 指向目录的
+//   链接就是这样，2026-12-16 实测）。两者都重做一次完整解析，非链接的 ENOTDIR 只是
+//   多付一次解析，结果不变。
+static int ldr_open_probe_hit(long rv) { return rv == -ELOOP || rv == -ENOTDIR; }
+// 路径以 / 结尾（且不只是 "/"）：POSIX 规定末段必须解析成目录，符号链接要跟随 ——
+//   `ls -ld dl/`、`stat dl/` 看到的是目标目录而不是链接本身。只用于 stat 族；
+//   unlink / rmdir / mkdir 不在此列（跟随后会对**目标**动手，Linux 是报错）。
+static int ldr_trailing_slash(const char *p) {
+    int n = 0; while (p[n]) n++;
+    return n > 1 && p[n - 1] == (char)47;
+}
+static int ldr_stat_is_link(const void *st) {
+    return ((*(const unsigned int *)((const char *)st + LDR_ST_MODE_OFF)) & 0170000)
+           == 0120000 /*S_IFLNK*/;
 }
 
 // 相对路径 + dirfd → guest 绝对规范路径（dirfd 不是 AT_FDCWD 时读取 /proc/self/fd
@@ -2791,16 +2841,30 @@ static void sigsys(int s, siginfo_t *info, void *uc) {
     //   st_mode 是垃圾、返回值 4 根本不是 fd —— 随后寄存器被污染，
     //   handler 内再发 syscall 就 SIGSEGV(SI_KERNEL)。
     //
-    //   入参寄存器仍要写回：sigsys_impl 会改写 a0/a1（把路径换成翻译后的
-    //   相对路径、把 vfork 的 flags 清位后靠 PC 回退重试）。
-    g[REG_RDI] = (greg_t)r[0];
-    g[REG_RSI] = (greg_t)r[1];
-    g[REG_RDX] = (greg_t)r[2];
-    g[REG_R10] = (greg_t)r[3];
-    g[REG_R8]  = (greg_t)r[4];
-    g[REG_R9]  = (greg_t)r[5];
-    // A rewound clone must retry with its syscall number, not its new flags.
-    g[REG_RAX] = (greg_t)(g[REG_RIP] < (greg_t)resume_ip ? r[8] : r[0]);
+    // ★★入参寄存器**只在 PC 回退重试时**写回（2026-12-16 ldr_bench 实测补）。
+    //
+    //   x86_64 syscall ABI：内核只改 rax / rcx / r11，rdi..r9 原样保留。编译器与
+    //   musl/glibc 的内联 syscall 都依赖这一点（asm 把 rdi 声明为纯输入），会把
+    //   循环里的指针留在 rdi 里跨 syscall 复用。旧实现无条件把 r[0]（此时已是
+    //   **返回值**）写回 RDI —— 每个被拦截的 syscall 之后 rdi 都被换成返回值。
+    //   实测：getcwd(buf) 循环第 1 次返回 2，第 2 次起 buf=2 → 全部 EFAULT
+    //   （50000 次失败 49999 次）。任何「同一指针连续调路径类 syscall」的循环
+    //   都可能踩到，且症状随编译器寄存器分配漂移，极难复现。
+    //
+    //   正常返回：只写 RAX，入参寄存器保持 guest 原值。
+    //   回退重试（vfork 降级，sigsys_impl 唯一会改入参的路径）：guest 要用**改过的**
+    //   入参重新执行 syscall 指令，所以写回入参，RAX 恢复成 syscall 号。
+    if (g[REG_RIP] < (greg_t)resume_ip) {
+        g[REG_RDI] = (greg_t)r[0];
+        g[REG_RSI] = (greg_t)r[1];
+        g[REG_RDX] = (greg_t)r[2];
+        g[REG_R10] = (greg_t)r[3];
+        g[REG_R8]  = (greg_t)r[4];
+        g[REG_R9]  = (greg_t)r[5];
+        g[REG_RAX] = (greg_t)r[8];
+    } else {
+        g[REG_RAX] = (greg_t)r[0];
+    }
 }
 #endif
 
@@ -2885,6 +2949,166 @@ static int legacy_path_to_at(long nr, long dirfd, const char *p,
     }
 }
 #endif
+
+// ============================================================================
+// dirfd 相对路径快速路径（2026-12-16）
+// ============================================================================
+// 慢路径（guest_abs_path）对 openat(dfd, "name") 这类调用要：readlink
+// /proc/self/fd/<dfd> 反查宿主路径 → 映射回 guest 绝对路径 → 从 guest 根逐段
+// readlinkat 解析符号链接 → 再交给内核。实测 fstatat(dirfd) 8.4× 原生，vroot 同项
+// 4.6×（docs/benchmark.md §20.8）。find / git / Python scandir 全是这种调用。
+//
+// 快速路径：满足下列全部条件时，直接对 (dfd, rel) 发真正的 syscall ——
+//   1. rel 非空、不以 / 开头、不以 / 结尾、不含 ".." 段；
+//   2. dfd 是目录，且（按 st_dev/st_ino 缓存的）校验结果是「安全目录」：
+//        - 宿主路径落在 rootfs 内，且不是任何 bind 的宿主侧（bind 走慢路径）；
+//        - 对应的 guest 路径 G 不在 /proc /sys /dev 透传树内；
+//        - G 之下（含 G 本身）没有任何 bind / 透传挂载点 —— 否则 "dsh/x" 这种
+//          rel 会落到 rootfs 里的挂载点空壳上，而慢路径会走 bind；
+//   3. rel 的中间各段都不是符号链接（逐段 readlinkat(dfd, 前缀)，只查 rel 自己的段，
+//      不再从 guest 根查起）；末段要跟随时同 probe：open/stat 带 NOFOLLOW 试探，
+//      其余跟随类操作先 readlinkat 末段。
+// 任何一条不满足（或末段是符号链接）都返回 0，调用方照旧走慢路径，语义完全不变。
+// 安全边界与慢路径相同：落在 rootfs 内、无 .. 、无符号链接时，(dfd, rel) 与慢路径
+// 翻译出的 (g_rootfs_fd, "./G/rel") 指向同一个对象。
+//
+// 缓存按目录 (dev, ino) 记「安全 / 不安全」，不记路径（路径只在回退时用，回退走慢路径
+// 现查），所以目录被改名不影响正确性。多线程 guest 的 SIGSYS 可能并发：条目用
+// 「校验字先清零 → 写字段 → 写校验字」，读者两次读校验字一致且与字段吻合才采信。
+// 已知边界：目录删除后同一文件系统上 inode 号被宿主侧新目录复用、而 guest 恰好
+// 持有指向那个宿主目录的 fd —— 前提本身（guest 拿到宿主目录 fd）就已越界，
+// 本 loader 也不是安全沙箱（README「已知限制」）。
+#define LDR_DFC_N 64
+#define LDR_DFC_MAGIC 0x9e3779b97f4a7c15UL
+static struct { unsigned long dev, ino, ok, chk; } g_dfc[LDR_DFC_N];
+
+static unsigned long ldr_dfc_sum(unsigned long dev, unsigned long ino, unsigned long ok) {
+    return (dev * 31 + ino) ^ (ok + 1) ^ LDR_DFC_MAGIC;
+}
+// 1 = 安全，0 = 不安全，-1 = 未缓存
+static int ldr_dfc_get(unsigned long dev, unsigned long ino) {
+    unsigned idx = (unsigned)((dev * 131 + ino) % LDR_DFC_N);
+    unsigned long c1 = __atomic_load_n(&g_dfc[idx].chk, __ATOMIC_ACQUIRE);
+    unsigned long d = g_dfc[idx].dev, i = g_dfc[idx].ino, ok = g_dfc[idx].ok;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    unsigned long c2 = __atomic_load_n(&g_dfc[idx].chk, __ATOMIC_RELAXED);
+    if (c1 == 0 || c1 != c2 || c1 != ldr_dfc_sum(d, i, ok)) return -1;
+    if (d != dev || i != ino) return -1;
+    return ok ? 1 : 0;
+}
+static void ldr_dfc_put(unsigned long dev, unsigned long ino, int ok) {
+    unsigned idx = (unsigned)((dev * 131 + ino) % LDR_DFC_N);
+    __atomic_store_n(&g_dfc[idx].chk, 0UL, __ATOMIC_RELEASE);
+    g_dfc[idx].dev = dev; g_dfc[idx].ino = ino; g_dfc[idx].ok = (unsigned long)(ok ? 1 : 0);
+    __atomic_store_n(&g_dfc[idx].chk, ldr_dfc_sum(dev, ino, (unsigned long)(ok ? 1 : 0)), __ATOMIC_RELEASE);
+}
+
+// 慢速校验一次：dfd 指向的目录能否走快速路径（见上方条件 2）
+static int ldr_dirfd_validate(long dfd) {
+    char lk[64]; int n = 0;
+    const char *pre = "/proc/self/fd/";
+    while (*pre) lk[n++] = *pre++;
+    ldr_num_str(dfd, lk, &n);
+    lk[n] = 0;
+    char h[PATH_MAX];
+    long r = raw6(SYS_readlinkat, -100, (long)lk, (long)h, PATH_MAX - 1, 0, 0);
+    if (r <= 0 || h[0] != (char)47) return 0;
+    h[r] = 0;
+    // bind 的宿主侧：走慢路径（host_to_guest 会优先按 bind 反查）
+    for (int k = 0; k < g_bind_n; k++) {
+        int hl = g_bind_hlen[k], ok = 1;
+        if (hl > r) continue;
+        for (int i = 0; i < hl; i++) if (h[i] != g_bind_h[k][i]) { ok = 0; break; }
+        if (ok && (h[hl] == 0 || h[hl] == (char)47)) return 0;
+    }
+    int rl = g_rootfs_host_len;
+    if (rl <= 0 || r < rl) return 0;
+    for (int i = 0; i < rl; i++) if (h[i] != g_rootfs_host[i]) return 0;
+    if (h[rl] != 0 && h[rl] != (char)47) return 0;
+    const char *g = h[rl] ? h + rl : "/";
+    // G 不能在透传树里，G 之下（含自身）不能有挂载点
+    static const char *const mnt[] = { "/proc", "/sys", "/dev" };
+    for (int i = 0; i < 3; i++)
+        if (path_is_under(g, mnt[i]) || path_is_under(mnt[i], g)) return 0;
+    if (g[0] == (char)47 && g[1] == 0) return 0;   // 根目录下有 /proc 等，上面已覆盖，显式再挡
+    for (int k = 0; k < g_bind_n; k++)
+        if (path_is_under(g_bind_g[k], g) || path_is_under(g, g_bind_g[k])) return 0;
+    return 1;
+}
+
+// 返回 1 = 已在快速路径完成（*out 为结果）；0 = 请走慢路径（未产生任何副作用）
+static int ldr_dirfd_fast(long nr, long dfd, const char *rel,
+                          unsigned long long a2, unsigned long long a3,
+                          unsigned long long a4, unsigned long long a5, long *out) {
+    // 1. 词法条件
+    int len = 0, seps = 0;
+    {
+        const char *s = rel;
+        int seg = 0;   // 当前段长度
+        int dots = 0;  // 当前段是否全是 '.'
+        for (;; s++, len++) {
+            char c = *s;
+            if (c == 0 || c == (char)47) {
+                if (seg == 2 && dots == 2) return 0;          // ".."
+                if (c == 0) break;
+                seps++; seg = 0; dots = 0;
+                continue;
+            }
+            seg++;
+            if (c == (char)46) dots++; else dots = 100;
+            if (len >= PATH_MAX - 2) return 0;
+        }
+    }
+    if (len == 0 || rel[0] == (char)47 || rel[len - 1] == (char)47) return 0;
+    // 2. dfd 是安全目录
+    unsigned long st[32];   // 256 字节，两种 ABI 的 struct stat 都装得下
+    if (raw6(SYS_fstat, dfd, (long)st, 0, 0, 0, 0) != 0) return 0;
+    if (((*(const unsigned int *)((const char *)st + LDR_ST_MODE_OFF)) & 0170000) != 0040000) return 0;
+    unsigned long dev = st[0], ino = st[1];
+    int ok = ldr_dfc_get(dev, ino);
+    if (ok < 0) { ok = ldr_dirfd_validate(dfd); ldr_dfc_put(dev, ino, ok); }
+    if (!ok) return 0;
+    // 3. 中间段不能是符号链接
+    if (seps) {
+        char pfx[PATH_MAX];
+        for (int i = 0; i < len; i++) {
+            if (rel[i] != (char)47 || i == 0) { pfx[i] = rel[i]; continue; }
+            pfx[i] = 0;
+            char t[8];
+            if (raw6(SYS_readlinkat, dfd, (long)pfx, (long)t, sizeof t, 0, 0) > 0) return 0;
+            pfx[i] = rel[i];
+        }
+    }
+    // 末段：是否跟随（与慢路径 follow_last 判定一致）
+    int follow = 1;
+    if (nr == SYS_readlinkat || nr == SYS_unlinkat || nr == SYS_mkdirat || nr == SYS_mknodat) follow = 0;
+    if (nr == SYS_newfstatat) follow = !((long)a3 & 0x100);
+    if (nr == SYS_statx)      follow = !((long)a2 & 0x100);
+    if (nr == SYS_fchmodat)   follow = !((long)a3 & 0x100);
+    if (nr == SYS_fchownat)   follow = !((long)a4 & 0x100);
+    if (nr == SYS_utimensat)  follow = !((long)a3 & 0x100);
+    if (nr == SYS_openat)     follow = !((long)a2 & LDR_O_NOFOLLOW);
+    if (!follow) {
+        *out = raw6(nr, dfd, (long)rel, (long)a2, (long)a3, (long)a4, (long)a5);
+        return 1;
+    }
+    if (nr == SYS_newfstatat) {
+        long rv = raw6(nr, dfd, (long)rel, (long)a2, (long)a3 | 0x100, (long)a4, (long)a5);
+        if (rv == 0 && ldr_stat_is_link((const void *)a2)) return 0;
+        *out = rv; return 1;
+    }
+    if (nr == SYS_openat && !(a2 & 0x200000 /*O_PATH*/)) {
+        long rv = raw6(nr, dfd, (long)rel, (long)a2 | LDR_O_NOFOLLOW, (long)a3, (long)a4, (long)a5);
+        if (ldr_open_probe_hit(rv)) return 0;   // 末段可能是链接：无副作用（ELOOP/ENOTDIR 不创建不截断）
+        *out = rv; return 1;
+    }
+    {
+        char t[8];
+        if (raw6(SYS_readlinkat, dfd, (long)rel, (long)t, sizeof t, 0, 0) > 0) return 0;
+    }
+    *out = raw6(nr, dfd, (long)rel, (long)a2, (long)a3, (long)a4, (long)a5);
+    return 1;
+}
 
 static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     (void)info;
@@ -3714,9 +3938,17 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
             // ★逐段 rootfs 内解析符号链接（绝对目标按 guest 根、相对按链接目录、
             //   .. 夹到根），防止绝对/相对链接逃出 rootfs。
             int follow_last = 1;
+            // ★SYS_lstat 必须在这里（2026-12-16 补）：漏掉时末段符号链接先被解析成
+            //   目标，随后的 lstat 看到的是目标 —— lstat 退化成 stat。x86_64 musl 的
+            //   lstat 走的正是这条老式号，实测症状：`test -L` 永远假、`ls -l` 不显示
+            //   链接、悬空链接 `ls -ld` / `rm` 报 No such file。
             if (nr == SYS_unlink || nr == SYS_rmdir || nr == SYS_mkdir ||
-                nr == SYS_mknod || nr == SYS_lchown || nr == SYS_readlink)
+                nr == SYS_mknod || nr == SYS_lchown || nr == SYS_readlink ||
+                nr == SYS_lstat)
                 follow_last = 0;
+            // 末尾 / 要求跟随（规范化会去掉 /，所以看 guest 传进来的原始指针）
+            if (nr == SYS_lstat && ldr_trailing_slash((const char *)r[0])) follow_last = 1;
+            if (nr == SYS_open && ((long)a1 & LDR_O_NOFOLLOW)) follow_last = 0;   // 同 openat
             int rr = guest_resolve_follow(lp, rbuf, follow_last);
             if (rr == 0) lp = rbuf;
             else if (rr == -2) { r[0] = (unsigned long long)(long)-ELOOP; return; }
@@ -4098,7 +4330,7 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
                 int k2 = 0;
                 while (rest[k2] && n2 < PATH_MAX - 1) buf[n2++] = rest[k2++];
                 buf[n2] = 0;
-                rv = n2;
+                rv = n2 + 1;   // 内核约定：返回长度含结尾 NUL（见下方 rootfs 分支注释）
                 break;
             }
             // 已映射成功就不再走 rootfs 裁剪
@@ -4122,14 +4354,20 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
                 for (int k = 0; k < g_rootfs_host_len; k++) {
                     if (buf[k] != g_rootfs_host[k]) { match = 0; break; }
                 }
+                // ★前缀必须落在路径边界上：rootfs=/x/alpine 不能把 /x/alpine2 裁成 "2"
+                if (match && buf[g_rootfs_host_len] != 0 && buf[g_rootfs_host_len] != (char)47) match = 0;
                 if (match) {
+                    // ★返回值是**含结尾 NUL 的长度**（内核 getcwd 约定，2026-12-16 补）。
+                    //   旧实现返回 strlen：musl 只判 >0 不受影响，但 glibc 的
+                    //   getcwd(NULL, 0) 会 realloc(path, 返回值) —— 少 1 字节就把 NUL
+                    //   截在分配区外，Ubuntu 容器里得到不带结尾的字符串（越界读）。
                     char *rest = buf + g_rootfs_host_len;
-                    if (*rest == 0) { buf[0] = (char)47; buf[1] = 0; rv = 1; }
+                    if (*rest == 0) { buf[0] = (char)47; buf[1] = 0; rv = 2; }
                     else {
                         int n2 = 0;
                         while (rest[n2]) { buf[n2] = rest[n2]; n2++; }
                         buf[n2] = 0;
-                        rv = n2;
+                        rv = n2 + 1;
                     }
                 }
             }
@@ -4604,6 +4842,14 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
     case SYS_statx: case SYS_unlinkat: case SYS_mkdirat: case SYS_fchmodat:
     case SYS_fchownat: case SYS_utimensat: case SYS_mknodat: {
         // ★guest 语义规范化 + /proc 宿主 pid 隔离（同 dsh-android）。
+        // ★dirfd 相对路径先试快速路径（条件与安全论证见 ldr_dirfd_fast）
+        if (a0 >= 0 && path && path[0] && path[0] != (char)47) {
+            long frv;
+            if (ldr_dirfd_fast(nr, a0, path, a2, a3, a4, a5, &frv)) {
+                r[0] = (unsigned long long)frv;
+                return;
+            }
+        }
         if (path && !(nr == SYS_readlinkat && a0 == -100 &&
                       (is_proc_self_fd(path) || is_proc_self_exe(path))))
             g_at_res = guest_abs_path(a0, path, g_at_path);
@@ -4651,6 +4897,9 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
         }
         if (a0 == -100 && path && path[0] == '/') {
             char buf[PATH_MAX];
+            // 末段 NOFOLLOW 试探（见下方 probe 注释）；oa2/oa3 存原始 flags 以便重做
+            int probe = 0;
+            unsigned long long oa2 = a2, oa3 = a3;
             // ★bind 映射优先于 rootfs 翻译（等价 proot -b）
             if (bind_map(path, buf)) {
                 long rvb = raw6(nr, -100 /*AT_FDCWD*/, (long)buf,
@@ -4664,13 +4913,25 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
                 int follow_last = 1;
                 if (nr == SYS_readlinkat || nr == SYS_unlinkat || nr == SYS_mkdirat ||
                     nr == SYS_mknodat) follow_last = 0;
-                if (nr == SYS_newfstatat) follow_last = !((long)a3 & 0x100);
-                if (nr == SYS_statx)      follow_last = !((long)a2 & 0x100);
+                if (nr == SYS_newfstatat) follow_last = !((long)a3 & 0x100) || ldr_trailing_slash((const char *)a1);
+                if (nr == SYS_statx)      follow_last = !((long)a2 & 0x100) || ldr_trailing_slash((const char *)a1);
                 if (nr == SYS_fchmodat)   follow_last = !((long)a3 & 0x100);
                 if (nr == SYS_fchownat)   follow_last = !((long)a4 & 0x100);
                 if (nr == SYS_utimensat)  follow_last = !((long)a3 & 0x100);
+                // ★O_NOFOLLOW：末段不跟随，交给内核按 Linux 语义报 -ELOOP（2026-12-16 补：
+                //   之前一律跟随，open(link, O_NOFOLLOW) 会打开链接目标 —— dirfd_test 差分发现）
+                if (nr == SYS_openat && ((long)a2 & LDR_O_NOFOLLOW)) follow_last = 0;
+                // ★probe（见 ldr_probe_reresolve）。
+                //   不对 O_PATH 试探：O_PATH|O_NOFOLLOW 打开符号链接本身而不报 ELOOP。
+                //   O_CREAT|O_EXCL 末段是符号链接时直接 -EEXIST，这本就是 Linux 语义
+                //   （旧实现会顺着链接去创建目标，反而不对）。
+                if (follow_last && nr == SYS_newfstatat) {
+                    probe = 1; a3 = oa3 | 0x100 /*AT_SYMLINK_NOFOLLOW*/;
+                } else if (follow_last && nr == SYS_openat && !(oa2 & 0x200000 /*O_PATH*/)) {
+                    probe = 1; a2 = oa2 | LDR_O_NOFOLLOW;
+                }
                 char rbufA[PATH_MAX];
-                int rr = guest_resolve_follow(path, rbufA, follow_last);
+                int rr = guest_resolve_follow(path, rbufA, probe ? 0 : follow_last);
                 if (rr == 0) make_rel(buf, rbufA);
                 else if (rr == -2) { r[0] = (unsigned long long)(long)-ELOOP; return; }
                 else make_rel(buf, path);
@@ -4708,6 +4969,16 @@ static void sigsys_impl(siginfo_t *info, void *uc, unsigned long long *r) {
                 case SYS_fchownat:   rv = raw6(SYS_fchownat, g_rootfs_fd, (long)buf, (long)a2, (long)a3, (long)a4, (long)a5); break;
                 case SYS_utimensat:  rv = raw6(SYS_utimensat, g_rootfs_fd, (long)buf, (long)a2, (long)a3, (long)a4, (long)a5); break;
                 case SYS_mknodat:    rv = raw6(SYS_mknodat, g_rootfs_fd, (long)buf, (long)a2, (long)a3, (long)a4, (long)a5); break;
+                }
+            }
+            if (probe) {
+                a2 = oa2; a3 = oa3;
+                int last_is_link = (nr == SYS_openat) ? ldr_open_probe_hit(rv)
+                                                      : (rv == 0 && ldr_stat_is_link((const void *)a2));
+                if (last_is_link) {
+                    rv = ldr_probe_reresolve(path, buf);
+                    if (rv == 0)
+                        rv = raw6(nr, g_rootfs_fd, (long)buf, (long)a2, (long)a3, (long)a4, (long)a5);
                 }
             }
             r[0] = (unsigned long long)rv;
@@ -5043,6 +5314,9 @@ static void install_filter(void) {
     static const struct sock_filter f[] = {
         // ★★★ 以下 cBPF 树由 tools/gen_bpf_tree.py 生成，勿手改。
         //  验证：python tools/verify_bpf_semantics.py <tree> <arch>
+        //  ★2026-12-16：序言不再读 instruction_pointer，loader 桩的 IP 豁免挪到 TRAP 出口
+        //  （见 gen_bpf_tree.py 注释）。判决逐条不变（bpf_equiv_check.py 穷举 8192 组合 0 差异），
+        //  但未登记号从此可进内核 seccomp 位图缓存，不再每次执行 BPF。
         //  aarch64 那份与原实现逐字节一致（153 条；生成器报 161 = 153 +
         //  PRO 序言 8 条，本注释里的数字都是「树体」条数，两者差 8 属正常）。
         //  x86_64 是 249 条：拦截的 syscall 从 33 个增到 57 个，多出 24 个
@@ -5057,513 +5331,511 @@ static void install_filter(void) {
         //      inotify_init(253)→inotify_init1(294)、signalfd(282)→signalfd4(289)。
         //  这些号的「等价翻译」逐条写在 handler 里，每条都附实测证据。
 #if defined(DSH_ARCH_AARCH64)
-BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, arch)),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, arch)),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
         BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_KILL_PROCESS),
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, instruction_pointer) + 4),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, LOADER_BASE_HI, 0, 1),
-        BPF_STMT(BPF_JMP|BPF_JA, 193),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_tgkill, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_tgkill, 0, 94),
-        BPF_STMT(BPF_JMP|BPF_JA, 190),
+        BPF_STMT(BPF_JMP|BPF_JA, 189),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_tgsigqueueinfo, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_tgsigqueueinfo, 0, 46),
-        BPF_STMT(BPF_JMP|BPF_JA, 187),
+        BPF_STMT(BPF_JMP|BPF_JA, 186),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_pidfd_send_signal, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_pidfd_send_signal, 0, 22),
-        BPF_STMT(BPF_JMP|BPF_JA, 184),
+        BPF_STMT(BPF_JMP|BPF_JA, 183),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_openat2, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_openat2, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 181),
+        BPF_STMT(BPF_JMP|BPF_JA, 180),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_pidfd_getfd, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_pidfd_getfd, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 178),
+        BPF_STMT(BPF_JMP|BPF_JA, 177),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_faccessat2, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_faccessat2, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 174),
+        BPF_STMT(BPF_JMP|BPF_JA, 176),
         BPF_STMT(BPF_JMP|BPF_JA, 175),
-        BPF_STMT(BPF_JMP|BPF_JA, 173),
-        BPF_STMT(BPF_JMP|BPF_JA, 172),
-        BPF_STMT(BPF_JMP|BPF_JA, 171),
+        BPF_STMT(BPF_JMP|BPF_JA, 174),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_pidfd_open, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_pidfd_open, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 169),
+        BPF_STMT(BPF_JMP|BPF_JA, 168),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_clone3, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone3, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 165),
+        BPF_STMT(BPF_JMP|BPF_JA, 167),
         BPF_STMT(BPF_JMP|BPF_JA, 166),
-        BPF_STMT(BPF_JMP|BPF_JA, 164),
-        BPF_STMT(BPF_JMP|BPF_JA, 163),
-        BPF_STMT(BPF_JMP|BPF_JA, 162),
+        BPF_STMT(BPF_JMP|BPF_JA, 165),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_renameat2, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_renameat2, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 160),
+        BPF_STMT(BPF_JMP|BPF_JA, 159),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_execveat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execveat, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 157),
+        BPF_STMT(BPF_JMP|BPF_JA, 156),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_statx, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_statx, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 153),
+        BPF_STMT(BPF_JMP|BPF_JA, 155),
         BPF_STMT(BPF_JMP|BPF_JA, 154),
-        BPF_STMT(BPF_JMP|BPF_JA, 152),
-        BPF_STMT(BPF_JMP|BPF_JA, 151),
-        BPF_STMT(BPF_JMP|BPF_JA, 150),
+        BPF_STMT(BPF_JMP|BPF_JA, 153),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_process_vm_readv, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_process_vm_readv, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 148),
+        BPF_STMT(BPF_JMP|BPF_JA, 147),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_process_vm_writev, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_process_vm_writev, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 144),
+        BPF_STMT(BPF_JMP|BPF_JA, 146),
         BPF_STMT(BPF_JMP|BPF_JA, 145),
-        BPF_STMT(BPF_JMP|BPF_JA, 143),
-        BPF_STMT(BPF_JMP|BPF_JA, 142),
-        BPF_STMT(BPF_JMP|BPF_JA, 141),
+        BPF_STMT(BPF_JMP|BPF_JA, 144),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_sendto, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendto, 0, 22),
-        BPF_STMT(BPF_JMP|BPF_JA, 139),
+        BPF_STMT(BPF_JMP|BPF_JA, 138),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_recvmsg, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_recvmsg, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 136),
+        BPF_STMT(BPF_JMP|BPF_JA, 135),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_clone, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone, 0, 6),
         BPF_STMT(BPF_JMP|BPF_JA, 125),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_execve, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execve, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 129),
+        BPF_STMT(BPF_JMP|BPF_JA, 131),
         BPF_STMT(BPF_JMP|BPF_JA, 130),
-        BPF_STMT(BPF_JMP|BPF_JA, 128),
-        BPF_STMT(BPF_JMP|BPF_JA, 127),
-        BPF_STMT(BPF_JMP|BPF_JA, 126),
+        BPF_STMT(BPF_JMP|BPF_JA, 129),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_recvfrom, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_recvfrom, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 124),
+        BPF_STMT(BPF_JMP|BPF_JA, 123),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_sendmsg, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendmsg, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 120),
+        BPF_STMT(BPF_JMP|BPF_JA, 122),
         BPF_STMT(BPF_JMP|BPF_JA, 121),
-        BPF_STMT(BPF_JMP|BPF_JA, 119),
-        BPF_STMT(BPF_JMP|BPF_JA, 118),
-        BPF_STMT(BPF_JMP|BPF_JA, 117),
+        BPF_STMT(BPF_JMP|BPF_JA, 120),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_sigqueueinfo, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_sigqueueinfo, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 115),
+        BPF_STMT(BPF_JMP|BPF_JA, 114),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_bind, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_bind, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 112),
+        BPF_STMT(BPF_JMP|BPF_JA, 111),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_connect, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_connect, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 108),
+        BPF_STMT(BPF_JMP|BPF_JA, 110),
         BPF_STMT(BPF_JMP|BPF_JA, 109),
-        BPF_STMT(BPF_JMP|BPF_JA, 107),
-        BPF_STMT(BPF_JMP|BPF_JA, 106),
-        BPF_STMT(BPF_JMP|BPF_JA, 105),
+        BPF_STMT(BPF_JMP|BPF_JA, 108),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_sigaction, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_sigaction, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 103),
+        BPF_STMT(BPF_JMP|BPF_JA, 102),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_sigprocmask, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_sigprocmask, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 99),
+        BPF_STMT(BPF_JMP|BPF_JA, 101),
         BPF_STMT(BPF_JMP|BPF_JA, 100),
-        BPF_STMT(BPF_JMP|BPF_JA, 98),
-        BPF_STMT(BPF_JMP|BPF_JA, 97),
-        BPF_STMT(BPF_JMP|BPF_JA, 96),
+        BPF_STMT(BPF_JMP|BPF_JA, 99),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_faccessat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_faccessat, 0, 46),
-        BPF_STMT(BPF_JMP|BPF_JA, 94),
+        BPF_STMT(BPF_JMP|BPF_JA, 93),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_readlinkat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_readlinkat, 0, 22),
-        BPF_STMT(BPF_JMP|BPF_JA, 91),
+        BPF_STMT(BPF_JMP|BPF_JA, 90),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_ptrace, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_ptrace, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 88),
+        BPF_STMT(BPF_JMP|BPF_JA, 87),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_kill, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_kill, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 85),
+        BPF_STMT(BPF_JMP|BPF_JA, 84),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_tkill, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_tkill, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 81),
+        BPF_STMT(BPF_JMP|BPF_JA, 83),
         BPF_STMT(BPF_JMP|BPF_JA, 82),
-        BPF_STMT(BPF_JMP|BPF_JA, 80),
-        BPF_STMT(BPF_JMP|BPF_JA, 79),
-        BPF_STMT(BPF_JMP|BPF_JA, 78),
+        BPF_STMT(BPF_JMP|BPF_JA, 81),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_newfstatat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_newfstatat, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 76),
+        BPF_STMT(BPF_JMP|BPF_JA, 75),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_utimensat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_utimensat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 72),
+        BPF_STMT(BPF_JMP|BPF_JA, 74),
         BPF_STMT(BPF_JMP|BPF_JA, 73),
-        BPF_STMT(BPF_JMP|BPF_JA, 71),
-        BPF_STMT(BPF_JMP|BPF_JA, 70),
-        BPF_STMT(BPF_JMP|BPF_JA, 69),
+        BPF_STMT(BPF_JMP|BPF_JA, 72),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fchmodat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fchmodat, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 67),
+        BPF_STMT(BPF_JMP|BPF_JA, 66),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fchownat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fchownat, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 64),
+        BPF_STMT(BPF_JMP|BPF_JA, 63),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_openat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_openat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 60),
+        BPF_STMT(BPF_JMP|BPF_JA, 62),
         BPF_STMT(BPF_JMP|BPF_JA, 61),
-        BPF_STMT(BPF_JMP|BPF_JA, 59),
-        BPF_STMT(BPF_JMP|BPF_JA, 58),
-        BPF_STMT(BPF_JMP|BPF_JA, 57),
+        BPF_STMT(BPF_JMP|BPF_JA, 60),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_chdir, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_chdir, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 55),
+        BPF_STMT(BPF_JMP|BPF_JA, 54),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fchdir, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fchdir, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 51),
+        BPF_STMT(BPF_JMP|BPF_JA, 53),
         BPF_STMT(BPF_JMP|BPF_JA, 52),
-        BPF_STMT(BPF_JMP|BPF_JA, 50),
-        BPF_STMT(BPF_JMP|BPF_JA, 49),
-        BPF_STMT(BPF_JMP|BPF_JA, 48),
+        BPF_STMT(BPF_JMP|BPF_JA, 51),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_unlinkat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_unlinkat, 0, 22),
-        BPF_STMT(BPF_JMP|BPF_JA, 46),
+        BPF_STMT(BPF_JMP|BPF_JA, 45),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_renameat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_renameat, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 43),
+        BPF_STMT(BPF_JMP|BPF_JA, 42),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_statfs, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_statfs, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 40),
+        BPF_STMT(BPF_JMP|BPF_JA, 39),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fstatfs, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fstatfs, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 36),
+        BPF_STMT(BPF_JMP|BPF_JA, 38),
         BPF_STMT(BPF_JMP|BPF_JA, 37),
-        BPF_STMT(BPF_JMP|BPF_JA, 35),
-        BPF_STMT(BPF_JMP|BPF_JA, 34),
-        BPF_STMT(BPF_JMP|BPF_JA, 33),
+        BPF_STMT(BPF_JMP|BPF_JA, 36),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_symlinkat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_symlinkat, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 31),
+        BPF_STMT(BPF_JMP|BPF_JA, 30),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_linkat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_linkat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 27),
+        BPF_STMT(BPF_JMP|BPF_JA, 29),
         BPF_STMT(BPF_JMP|BPF_JA, 28),
-        BPF_STMT(BPF_JMP|BPF_JA, 26),
-        BPF_STMT(BPF_JMP|BPF_JA, 25),
-        BPF_STMT(BPF_JMP|BPF_JA, 24),
+        BPF_STMT(BPF_JMP|BPF_JA, 27),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_inotify_add_watch, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_inotify_add_watch, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 22),
+        BPF_STMT(BPF_JMP|BPF_JA, 21),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mknodat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mknodat, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 19),
+        BPF_STMT(BPF_JMP|BPF_JA, 18),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mkdirat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mkdirat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 15),
+        BPF_STMT(BPF_JMP|BPF_JA, 17),
         BPF_STMT(BPF_JMP|BPF_JA, 16),
-        BPF_STMT(BPF_JMP|BPF_JA, 14),
-        BPF_STMT(BPF_JMP|BPF_JA, 13),
-        BPF_STMT(BPF_JMP|BPF_JA, 12),
+        BPF_STMT(BPF_JMP|BPF_JA, 15),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_getcwd, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_getcwd, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 9),
+        BPF_STMT(BPF_JMP|BPF_JA, 11),
         BPF_STMT(BPF_JMP|BPF_JA, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 8),
-        BPF_STMT(BPF_JMP|BPF_JA, 7),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 8),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 5),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 8),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 12),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 3),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 6),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
         BPF_STMT(BPF_ALU|BPF_AND|BPF_K, 0x4000),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 1),
-        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 3, 0),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, instruction_pointer) + 4),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, LOADER_BASE_HI, 1, 0),
         BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_TRAP),
+        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
 #else
-BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, arch)),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, arch)),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, AUDIT_ARCH_X86_64, 1, 0),
         BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_KILL_PROCESS),
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, instruction_pointer) + 4),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, LOADER_BASE_HI, 0, 1),
-        BPF_STMT(BPF_JMP|BPF_JA, 297),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mknod, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mknod, 0, 146),
-        BPF_STMT(BPF_JMP|BPF_JA, 294),
+        BPF_STMT(BPF_JMP|BPF_JA, 293),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_symlinkat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_symlinkat, 0, 74),
-        BPF_STMT(BPF_JMP|BPF_JA, 291),
+        BPF_STMT(BPF_JMP|BPF_JA, 290),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_process_vm_writev, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_process_vm_writev, 0, 38),
-        BPF_STMT(BPF_JMP|BPF_JA, 288),
+        BPF_STMT(BPF_JMP|BPF_JA, 287),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_pidfd_open, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_pidfd_open, 0, 18),
-        BPF_STMT(BPF_JMP|BPF_JA, 285),
+        BPF_STMT(BPF_JMP|BPF_JA, 284),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_openat2, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_openat2, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 282),
+        BPF_STMT(BPF_JMP|BPF_JA, 281),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_pidfd_getfd, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_pidfd_getfd, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 279),
+        BPF_STMT(BPF_JMP|BPF_JA, 278),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_faccessat2, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_faccessat2, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 275),
+        BPF_STMT(BPF_JMP|BPF_JA, 277),
         BPF_STMT(BPF_JMP|BPF_JA, 276),
-        BPF_STMT(BPF_JMP|BPF_JA, 274),
-        BPF_STMT(BPF_JMP|BPF_JA, 273),
-        BPF_STMT(BPF_JMP|BPF_JA, 272),
+        BPF_STMT(BPF_JMP|BPF_JA, 275),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_clone3, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone3, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 269),
+        BPF_STMT(BPF_JMP|BPF_JA, 271),
         BPF_STMT(BPF_JMP|BPF_JA, 270),
-        BPF_STMT(BPF_JMP|BPF_JA, 268),
-        BPF_STMT(BPF_JMP|BPF_JA, 267),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_execveat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execveat, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 265),
+        BPF_STMT(BPF_JMP|BPF_JA, 264),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_statx, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_statx, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 262),
+        BPF_STMT(BPF_JMP|BPF_JA, 261),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_pidfd_send_signal, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_pidfd_send_signal, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 258),
+        BPF_STMT(BPF_JMP|BPF_JA, 260),
         BPF_STMT(BPF_JMP|BPF_JA, 259),
-        BPF_STMT(BPF_JMP|BPF_JA, 257),
-        BPF_STMT(BPF_JMP|BPF_JA, 256),
-        BPF_STMT(BPF_JMP|BPF_JA, 255),
+        BPF_STMT(BPF_JMP|BPF_JA, 258),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_renameat2, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_renameat2, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 252),
+        BPF_STMT(BPF_JMP|BPF_JA, 254),
         BPF_STMT(BPF_JMP|BPF_JA, 253),
-        BPF_STMT(BPF_JMP|BPF_JA, 251),
-        BPF_STMT(BPF_JMP|BPF_JA, 250),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_utimensat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_utimensat, 0, 18),
-        BPF_STMT(BPF_JMP|BPF_JA, 248),
+        BPF_STMT(BPF_JMP|BPF_JA, 247),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_eventfd, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_eventfd, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 245),
+        BPF_STMT(BPF_JMP|BPF_JA, 244),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_tgsigqueueinfo, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_tgsigqueueinfo, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 242),
+        BPF_STMT(BPF_JMP|BPF_JA, 241),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_process_vm_readv, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_process_vm_readv, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 238),
+        BPF_STMT(BPF_JMP|BPF_JA, 240),
         BPF_STMT(BPF_JMP|BPF_JA, 239),
-        BPF_STMT(BPF_JMP|BPF_JA, 237),
-        BPF_STMT(BPF_JMP|BPF_JA, 236),
-        BPF_STMT(BPF_JMP|BPF_JA, 235),
+        BPF_STMT(BPF_JMP|BPF_JA, 238),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_signalfd, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_signalfd, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 232),
+        BPF_STMT(BPF_JMP|BPF_JA, 234),
         BPF_STMT(BPF_JMP|BPF_JA, 233),
-        BPF_STMT(BPF_JMP|BPF_JA, 231),
-        BPF_STMT(BPF_JMP|BPF_JA, 230),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fchmodat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fchmodat, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 228),
+        BPF_STMT(BPF_JMP|BPF_JA, 227),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_faccessat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_faccessat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 224),
+        BPF_STMT(BPF_JMP|BPF_JA, 226),
         BPF_STMT(BPF_JMP|BPF_JA, 225),
-        BPF_STMT(BPF_JMP|BPF_JA, 223),
-        BPF_STMT(BPF_JMP|BPF_JA, 222),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_readlinkat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_readlinkat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 219),
+        BPF_STMT(BPF_JMP|BPF_JA, 221),
         BPF_STMT(BPF_JMP|BPF_JA, 220),
-        BPF_STMT(BPF_JMP|BPF_JA, 218),
-        BPF_STMT(BPF_JMP|BPF_JA, 217),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_inotify_add_watch, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_inotify_add_watch, 0, 34),
-        BPF_STMT(BPF_JMP|BPF_JA, 215),
+        BPF_STMT(BPF_JMP|BPF_JA, 214),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fchownat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fchownat, 0, 18),
-        BPF_STMT(BPF_JMP|BPF_JA, 212),
+        BPF_STMT(BPF_JMP|BPF_JA, 211),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_unlinkat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_unlinkat, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 209),
+        BPF_STMT(BPF_JMP|BPF_JA, 208),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_renameat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_renameat, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 206),
+        BPF_STMT(BPF_JMP|BPF_JA, 205),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_linkat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_linkat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 202),
+        BPF_STMT(BPF_JMP|BPF_JA, 204),
         BPF_STMT(BPF_JMP|BPF_JA, 203),
-        BPF_STMT(BPF_JMP|BPF_JA, 201),
-        BPF_STMT(BPF_JMP|BPF_JA, 200),
-        BPF_STMT(BPF_JMP|BPF_JA, 199),
+        BPF_STMT(BPF_JMP|BPF_JA, 202),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_newfstatat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_newfstatat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 196),
+        BPF_STMT(BPF_JMP|BPF_JA, 198),
         BPF_STMT(BPF_JMP|BPF_JA, 197),
-        BPF_STMT(BPF_JMP|BPF_JA, 195),
-        BPF_STMT(BPF_JMP|BPF_JA, 194),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mkdirat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mkdirat, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 192),
+        BPF_STMT(BPF_JMP|BPF_JA, 191),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mknodat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mknodat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 188),
+        BPF_STMT(BPF_JMP|BPF_JA, 190),
         BPF_STMT(BPF_JMP|BPF_JA, 189),
-        BPF_STMT(BPF_JMP|BPF_JA, 187),
-        BPF_STMT(BPF_JMP|BPF_JA, 186),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_openat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_openat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 183),
+        BPF_STMT(BPF_JMP|BPF_JA, 185),
         BPF_STMT(BPF_JMP|BPF_JA, 184),
-        BPF_STMT(BPF_JMP|BPF_JA, 182),
-        BPF_STMT(BPF_JMP|BPF_JA, 181),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_time, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_time, 0, 18),
-        BPF_STMT(BPF_JMP|BPF_JA, 179),
+        BPF_STMT(BPF_JMP|BPF_JA, 178),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_tgkill, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_tgkill, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 176),
+        BPF_STMT(BPF_JMP|BPF_JA, 175),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_utimes, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_utimes, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 173),
+        BPF_STMT(BPF_JMP|BPF_JA, 172),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_inotify_init, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_inotify_init, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 169),
+        BPF_STMT(BPF_JMP|BPF_JA, 171),
         BPF_STMT(BPF_JMP|BPF_JA, 170),
-        BPF_STMT(BPF_JMP|BPF_JA, 168),
-        BPF_STMT(BPF_JMP|BPF_JA, 167),
-        BPF_STMT(BPF_JMP|BPF_JA, 166),
+        BPF_STMT(BPF_JMP|BPF_JA, 169),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_epoll_create, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_epoll_create, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 163),
+        BPF_STMT(BPF_JMP|BPF_JA, 165),
         BPF_STMT(BPF_JMP|BPF_JA, 164),
-        BPF_STMT(BPF_JMP|BPF_JA, 162),
-        BPF_STMT(BPF_JMP|BPF_JA, 161),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fstatfs, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fstatfs, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 159),
+        BPF_STMT(BPF_JMP|BPF_JA, 158),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_tkill, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_tkill, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 155),
+        BPF_STMT(BPF_JMP|BPF_JA, 157),
         BPF_STMT(BPF_JMP|BPF_JA, 156),
-        BPF_STMT(BPF_JMP|BPF_JA, 154),
-        BPF_STMT(BPF_JMP|BPF_JA, 153),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_statfs, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_statfs, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 150),
+        BPF_STMT(BPF_JMP|BPF_JA, 152),
         BPF_STMT(BPF_JMP|BPF_JA, 151),
-        BPF_STMT(BPF_JMP|BPF_JA, 149),
-        BPF_STMT(BPF_JMP|BPF_JA, 148),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_truncate, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_truncate, 0, 70),
-        BPF_STMT(BPF_JMP|BPF_JA, 146),
+        BPF_STMT(BPF_JMP|BPF_JA, 145),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_symlink, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_symlink, 0, 34),
-        BPF_STMT(BPF_JMP|BPF_JA, 143),
+        BPF_STMT(BPF_JMP|BPF_JA, 142),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_lchown, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_lchown, 0, 18),
-        BPF_STMT(BPF_JMP|BPF_JA, 140),
+        BPF_STMT(BPF_JMP|BPF_JA, 139),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_getpgrp, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_getpgrp, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 137),
+        BPF_STMT(BPF_JMP|BPF_JA, 136),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_sigqueueinfo, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_sigqueueinfo, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 134),
+        BPF_STMT(BPF_JMP|BPF_JA, 133),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_utime, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_utime, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 130),
+        BPF_STMT(BPF_JMP|BPF_JA, 132),
         BPF_STMT(BPF_JMP|BPF_JA, 131),
-        BPF_STMT(BPF_JMP|BPF_JA, 129),
-        BPF_STMT(BPF_JMP|BPF_JA, 128),
-        BPF_STMT(BPF_JMP|BPF_JA, 127),
+        BPF_STMT(BPF_JMP|BPF_JA, 130),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_ptrace, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_ptrace, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 124),
+        BPF_STMT(BPF_JMP|BPF_JA, 126),
         BPF_STMT(BPF_JMP|BPF_JA, 125),
-        BPF_STMT(BPF_JMP|BPF_JA, 123),
-        BPF_STMT(BPF_JMP|BPF_JA, 122),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_chmod, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_chmod, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 120),
+        BPF_STMT(BPF_JMP|BPF_JA, 119),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_chown, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_chown, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 116),
+        BPF_STMT(BPF_JMP|BPF_JA, 118),
         BPF_STMT(BPF_JMP|BPF_JA, 117),
-        BPF_STMT(BPF_JMP|BPF_JA, 115),
-        BPF_STMT(BPF_JMP|BPF_JA, 114),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_readlink, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_readlink, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 111),
+        BPF_STMT(BPF_JMP|BPF_JA, 113),
         BPF_STMT(BPF_JMP|BPF_JA, 112),
-        BPF_STMT(BPF_JMP|BPF_JA, 110),
-        BPF_STMT(BPF_JMP|BPF_JA, 109),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rename, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rename, 0, 18),
-        BPF_STMT(BPF_JMP|BPF_JA, 107),
+        BPF_STMT(BPF_JMP|BPF_JA, 106),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rmdir, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rmdir, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 104),
+        BPF_STMT(BPF_JMP|BPF_JA, 103),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_link, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_link, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 101),
+        BPF_STMT(BPF_JMP|BPF_JA, 100),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_unlink, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_unlink, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 97),
+        BPF_STMT(BPF_JMP|BPF_JA, 99),
         BPF_STMT(BPF_JMP|BPF_JA, 98),
-        BPF_STMT(BPF_JMP|BPF_JA, 96),
-        BPF_STMT(BPF_JMP|BPF_JA, 95),
-        BPF_STMT(BPF_JMP|BPF_JA, 94),
+        BPF_STMT(BPF_JMP|BPF_JA, 97),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_mkdir, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mkdir, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 91),
+        BPF_STMT(BPF_JMP|BPF_JA, 93),
         BPF_STMT(BPF_JMP|BPF_JA, 92),
-        BPF_STMT(BPF_JMP|BPF_JA, 90),
-        BPF_STMT(BPF_JMP|BPF_JA, 89),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_chdir, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_chdir, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 87),
+        BPF_STMT(BPF_JMP|BPF_JA, 86),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_fchdir, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fchdir, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 83),
+        BPF_STMT(BPF_JMP|BPF_JA, 85),
         BPF_STMT(BPF_JMP|BPF_JA, 84),
-        BPF_STMT(BPF_JMP|BPF_JA, 82),
-        BPF_STMT(BPF_JMP|BPF_JA, 81),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_getcwd, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_getcwd, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 78),
+        BPF_STMT(BPF_JMP|BPF_JA, 80),
         BPF_STMT(BPF_JMP|BPF_JA, 79),
-        BPF_STMT(BPF_JMP|BPF_JA, 77),
-        BPF_STMT(BPF_JMP|BPF_JA, 76),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_accept, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_accept, 0, 34),
-        BPF_STMT(BPF_JMP|BPF_JA, 74),
+        BPF_STMT(BPF_JMP|BPF_JA, 73),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_recvmsg, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_recvmsg, 0, 18),
-        BPF_STMT(BPF_JMP|BPF_JA, 71),
+        BPF_STMT(BPF_JMP|BPF_JA, 70),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_clone, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone, 0, 10),
         BPF_STMT(BPF_JMP|BPF_JA, 60),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_execve, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_execve, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 65),
+        BPF_STMT(BPF_JMP|BPF_JA, 64),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_kill, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_kill, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 61),
+        BPF_STMT(BPF_JMP|BPF_JA, 63),
         BPF_STMT(BPF_JMP|BPF_JA, 62),
-        BPF_STMT(BPF_JMP|BPF_JA, 60),
-        BPF_STMT(BPF_JMP|BPF_JA, 59),
-        BPF_STMT(BPF_JMP|BPF_JA, 58),
+        BPF_STMT(BPF_JMP|BPF_JA, 61),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_bind, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_bind, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 55),
+        BPF_STMT(BPF_JMP|BPF_JA, 57),
         BPF_STMT(BPF_JMP|BPF_JA, 56),
-        BPF_STMT(BPF_JMP|BPF_JA, 54),
-        BPF_STMT(BPF_JMP|BPF_JA, 53),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_recvfrom, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_recvfrom, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 51),
+        BPF_STMT(BPF_JMP|BPF_JA, 50),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_sendmsg, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendmsg, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 47),
+        BPF_STMT(BPF_JMP|BPF_JA, 49),
         BPF_STMT(BPF_JMP|BPF_JA, 48),
-        BPF_STMT(BPF_JMP|BPF_JA, 46),
-        BPF_STMT(BPF_JMP|BPF_JA, 45),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_sendto, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_sendto, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 42),
+        BPF_STMT(BPF_JMP|BPF_JA, 44),
         BPF_STMT(BPF_JMP|BPF_JA, 43),
-        BPF_STMT(BPF_JMP|BPF_JA, 41),
-        BPF_STMT(BPF_JMP|BPF_JA, 40),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_sigaction, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_sigaction, 0, 18),
-        BPF_STMT(BPF_JMP|BPF_JA, 38),
+        BPF_STMT(BPF_JMP|BPF_JA, 37),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_access, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_access, 0, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 35),
+        BPF_STMT(BPF_JMP|BPF_JA, 34),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_pipe, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_pipe, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 32),
+        BPF_STMT(BPF_JMP|BPF_JA, 31),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_connect, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_connect, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 28),
+        BPF_STMT(BPF_JMP|BPF_JA, 30),
         BPF_STMT(BPF_JMP|BPF_JA, 29),
-        BPF_STMT(BPF_JMP|BPF_JA, 27),
-        BPF_STMT(BPF_JMP|BPF_JA, 26),
-        BPF_STMT(BPF_JMP|BPF_JA, 25),
+        BPF_STMT(BPF_JMP|BPF_JA, 28),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_rt_sigprocmask, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_rt_sigprocmask, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 22),
+        BPF_STMT(BPF_JMP|BPF_JA, 24),
         BPF_STMT(BPF_JMP|BPF_JA, 23),
-        BPF_STMT(BPF_JMP|BPF_JA, 21),
-        BPF_STMT(BPF_JMP|BPF_JA, 20),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_stat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_stat, 0, 6),
-        BPF_STMT(BPF_JMP|BPF_JA, 18),
+        BPF_STMT(BPF_JMP|BPF_JA, 17),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_lstat, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_lstat, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 14),
+        BPF_STMT(BPF_JMP|BPF_JA, 16),
         BPF_STMT(BPF_JMP|BPF_JA, 15),
-        BPF_STMT(BPF_JMP|BPF_JA, 13),
-        BPF_STMT(BPF_JMP|BPF_JA, 12),
         BPF_JUMP(BPF_JMP|BPF_JGT|BPF_K, SYS_open, 2, 0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_open, 0, 2),
+        BPF_STMT(BPF_JMP|BPF_JA, 9),
+        BPF_STMT(BPF_JMP|BPF_JA, 11),
         BPF_STMT(BPF_JMP|BPF_JA, 10),
-        BPF_STMT(BPF_JMP|BPF_JA, 8),
-        BPF_STMT(BPF_JMP|BPF_JA, 7),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 8),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 5),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 8),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 12),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 3),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 6),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, args) + 0),
         BPF_STMT(BPF_ALU|BPF_AND|BPF_K, 0x4000),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 1),
-        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 3, 0),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, instruction_pointer) + 4),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, LOADER_BASE_HI, 1, 0),
         BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_TRAP),
+        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
 #endif
     };
 
@@ -6174,6 +6446,25 @@ int ldr_main(int argc, char **argv, char **envp) {
       *dp = 0;
       while (g_rootfs_host_len > 1 && g_rootfs_host[g_rootfs_host_len - 1] == (char)47) g_rootfs_host_len--;
       g_rootfs_host[g_rootfs_host_len] = 0; }
+    // ★用已打开的 rootfs fd 反查内核视角的规范路径（2026-12-16 补）。
+    //   前缀裁剪拿 g_rootfs_host 去比对内核 getcwd / /proc/self/fd 的输出，二者都是
+    //   规范绝对路径；而参数可能是相对路径（`rootfs`）或别名（/data/user/0 ↔
+    //   /data/data、/sdcard ↔ /storage/emulated/0）。实测传相对路径时 getcwd 漏出
+    //   宿主路径、cd 之后的 exec 报「REEXEC: rootfs 重开失败」（ensure_rootfs_fd 也用它重开）。
+    //   读不到时保留参数原文（与旧行为一致）。
+    { char lp[48]; int n = 0;
+      const char *pre = "/proc/self/fd/";
+      while (*pre) lp[n++] = *pre++;
+      ldr_num_str((long)g_rootfs_fd, lp, &n);
+      lp[n] = 0;
+      char real[PATH_MAX];
+      long rl = raw6(SYS_readlinkat, -100 /*AT_FDCWD*/, (long)lp, (long)real, PATH_MAX - 1, 0, 0);
+      if (rl > 0 && rl < PATH_MAX - 1 && real[0] == (char)47) {
+          while (rl > 1 && real[rl - 1] == (char)47) rl--;
+          for (long k = 0; k < rl; k++) g_rootfs_host[k] = real[k];
+          g_rootfs_host[rl] = 0;
+          g_rootfs_host_len = (int)rl;
+      } }
     ldr_init_guest_cwd();
     // 启动诊断输出默认静默。
     //

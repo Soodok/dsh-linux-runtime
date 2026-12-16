@@ -383,8 +383,25 @@ def main():
     stmt('BPF_STMT(BPF_ALU|BPF_AND|BPF_K, 0x4000)')
     jmp('JEQ', '0', 'ALLOW', 'TRAP')
 
+    # ★loader 桩的 IP 豁免只放在 TRAP 出口上，不放在序言里（2026-12-16，ldr_bench 实测）。
+    #
+    #   旧序言是「arch → 读 instruction_pointer → 读 nr → 树」：**每一个** syscall
+    #   的判决都依赖 IP。内核 5.11+ 的 seccomp 位图缓存（seccomp_cache_prepare）
+    #   只缓存「只看 arch/nr 就能定为 ALLOW」的号 —— 一读 IP 就判为不可缓存，
+    #   于是 read/write/mmap/futex 这些从不需要翻译的 syscall 每次都要完整跑一遍
+    #   BPF（实测未登记的 getpid 1.98× 原生）。
+    #
+    #   新顺序「arch → nr → 树」：未登记号的路径从不碰 IP → 可缓存 → 内核直接放行、
+    #   根本不进 BPF。登记号走到 TRAP 出口时才读 IP：loader 自己的桩（高 32 位 ==
+    #   LOADER_BASE_HI）放行，其余 TRAP。判决语义与旧序言**逐条等价**：
+    #     未登记 + 任意 IP → ALLOW；登记 + 桩 IP → ALLOW；登记 + 其他 IP → TRAP
+    #   （clone 先过 CLONE_CHK，只有 vfork 形状才到 TRAP 出口，同样逐条等价）。
+    #   cBPF 只能向前跳，所以 TRAP 出口排在 ALLOW 之前。
+    label('TRAP')
+    stmt('BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, instruction_pointer) + 4)')
+    jmp('JEQ', 'BASEHI', 'ALLOW', 'TRAP_RET')
+    label('TRAP_RET'); stmt('BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_TRAP)')
     label('ALLOW'); stmt('BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW)')
-    label('TRAP');  stmt('BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_TRAP)')
 
     PRO = [
         ('stmt', 'BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, arch))'),
@@ -392,15 +409,6 @@ def main():
         ('label', 'KILLP'),
         ('stmt', 'BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_KILL_PROCESS)'),
         ('label', 'ARCH_OK'),
-        # ★这条不能少：放行 loader 自己的裸 syscall 桩（见 pitfalls #27）
-        ('stmt', 'BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, instruction_pointer) + 4)'),
-        # sock_filter.jt/jf are u8; jump directly to the far ALLOW label overflows
-        # once the x86 tree grows beyond 255 instructions. Use a short conditional
-        # branch followed by a 32-bit JA trampoline instead.
-        ('jmp', ('JEQ', 'BASEHI', 'BASE_ALLOW', 'NOTSTUB')),
-        ('label', 'BASE_ALLOW'),
-        ('ja', 'ALLOW'),
-        ('label', 'NOTSTUB'),
         ('stmt', 'BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr))'),
     ]
     full = PRO + L

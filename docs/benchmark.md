@@ -2435,3 +2435,257 @@ microdroid 镜像都在，官方终端 App 也能安装 525 MB 的 Debian 镜像
 `Failed to remove memlock rlimit` 与 Gunyah 的 `ENODEV`）。产品要覆盖
 所有手机，只能走不依赖 root/机型适配的通用路。
 
+
+## 20. loader 工程化基准：ldr_bench（2026-12-16，Android 14 x86_64 模拟器）
+
+### 20.1 方法
+
+- 基准程序 `bench/ldr_bench.c`：无 libc、裸 syscall 的静态 ELF（x86_64 / aarch64），
+  同一份二进制既在容器里跑（经 loader），也在宿主原生跑（基线）。
+  另带 `-DLDR_BENCH_NO_DATA` 变体（只有 .text+.bss 的静态程序），专测装载慢路径。
+- 维度：未登记 syscall（getpid / read）、路径类（stat / `..` / ENOENT / access /
+  open / dirfd 相对的 openat、fstatat）、readdir、getcwd、readlink、纯计算、
+  容器内 fork+exec、**宿主→进容器 spawn**、真实负载 `bench/ldr_bench_wl.sh`
+  （find + cat + `ls -lR` + 50 次 exec）。
+- 纪律同第一节：设备上计时；`bench/ldr_bench.sh` 每轮把各变体**交替**跑一遍；
+  取各轮中位数；`*_fail ≠ 0` 的维度报表直接标 FAIL，不给数字。
+- 环境：AVD `dsh34`（Android 14、x86_64、kernel 6.1、6 核），adb shell 域。
+  **注意**：shell 域没有 zygote 给 App 装的那层 seccomp，所以这里量的是 loader
+  自身开销；App 进程里多一层只按号判的过滤器（同样可进位图缓存）。
+
+### 20.2 结果（7 轮中位；base = 修复前产物，new = 本次产物）
+
+| 维度 | base | new | 变化 | 原生 |
+|---|---|---|---|---|
+| getpid（未登记 syscall） | 141.8 ns | 80.4 ns | **−43%** | 70.0 ns |
+| read /dev/zero 64B | 174.1 ns | 123.1 ns | **−29%** | 106.2 ns |
+| stat 绝对路径 | 2.32 µs | 1.75 µs | **−25%** | 681 ns |
+| stat 含 `../` | 2.23 µs | 1.83 µs | −18% | 1.02 µs |
+| stat 不存在 | 3.46 µs | 2.88 µs | −17% | 707 ns |
+| access | 3.20 µs | 3.20 µs | 0 | 949 ns |
+| open+read+close | 3.14 µs | 2.50 µs | **−20%** | 1.32 µs |
+| openat(dirfd, 相对名) | 4.27 µs | 3.61 µs | −15% | 813 ns |
+| fstatat(dirfd, 相对名) | 3.70 µs | 3.05 µs | −18% | 356 ns |
+| readdir /bin | 18.6 µs | 17.6 µs | −5% | 17.0 µs |
+| getcwd | **FAIL（50000 次失败 49999）** | 904 ns | 修复 | 120 ns |
+| 容器内 fork+exec | 659 µs | 659 µs | 0 | — |
+| spawn（宿主→容器 /bin/true） | 794 µs | 827 µs | 噪声内 | — |
+| 真实负载 wl.sh | 59.0 ms | 59.2 ms | 噪声内 | — |
+
+spawn 单独做过 20 轮 × 300 次的逐项二分（每个修复单独叠在 base 上、同轮交替）：
+各变体 p25–p75 区间全部重叠，单项差 ≤ 17 µs，而该配置下中位数的标准误约 15 µs；
+`/proc/self/fd` 那次 readlink 实测 ≈ 1 µs。结论：修复对 spawn **无可测成本**，
+早先一次 +9% 的读数是模拟器调度噪声（同一 base 在不同批次间漂 742–824 µs）。
+
+### 20.3 性能改动
+
+1. **BPF 序言不再读 instruction_pointer**（`gen_bpf_tree.py`）。读了 IP 的过滤器在
+   内核 5.11+ 一律不可进 seccomp 位图缓存，于是 read/write/mmap/futex 每次都要跑
+   一遍 BPF。IP 豁免挪到 TRAP 出口后，`tools/bpf_equiv_check.py` 穷举
+   nr 0–1023 × {桩 IP, 其他 IP} × 4 种 clone 形状 = 8192 组合，**判决 0 差异**；
+   可缓存的放行号 aarch64 0 → 978、x86_64 0 → 952。
+2. **末段 NOFOLLOW 试探**：路径类 syscall 的开销 ≈ trap（≈0.7 µs）+ 每段一次
+   `readlinkat`（≈0.35 µs，逐段在 rootfs 内解析符号链接是防逃逸的安全措施，不能省）。
+   - 末段不跟随的操作（lstat / readlink / unlink / mkdir…）：末段那次 readlinkat
+     的结果本来就用不上，直接省掉。
+   - open / stat 跟随末段时：先带 `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW` 发真正的
+     syscall，末段是符号链接时内核会明说（`-ELOOP`；带 `O_DIRECTORY` 时是
+     `-ENOTDIR`；fstatat 看到 `S_IFLNK`），这时才完整解析重做。
+     `O_PATH` 不试探（`O_PATH|O_NOFOLLOW` 会打开链接本身）。
+   - 中间段仍逐段解析，安全语义不变。`access` 没有对应的 NOFOLLOW 标志，所以没动。
+
+### 20.4 这次测出来并修掉的正确性 bug
+
+| # | 症状 | 根因 |
+|---|---|---|
+| 1 | 只有 .text+.bss 的静态程序进容器即 SIGSEGV | 装载慢路径 pread 进匿名 RW 区后没恢复可执行；现在只对 `PF_X` 段补 mprotect |
+| 2 | x86_64：同一指针连续调路径 syscall，第 2 次起 EFAULT（getcwd 50000 次失败 49999） | sigsys 包装每次把返回值写回 RDI；x86_64 ABI 下 rdi 是保留寄存器 |
+| 3 | getcwd 返回值少 1（glibc `getcwd(NULL,0)` 按返回值 realloc 截断） | 内核语义是 strlen+1 |
+| 4 | rootfs 参数是相对路径/别名时 getcwd 漏宿主路径、cd 后 exec 失败 | 前缀裁剪用的是参数原文；现用 `/proc/self/fd/<rootfs_fd>` 反查规范路径 |
+| 5 | rootfs 前缀匹配没检查路径边界（`/x/rootfs2` 会被当成 `/x/rootfs` 之下） | getcwd 与 `host_to_guest` 都补了边界检查 |
+| 6 | **x86_64：lstat 退化成 stat** —— `test -L` 永远假、`ls -l` 不显示链接、悬空/环链接 `ls -ld` 与 `rm` 失败、`rm -rf` 删不掉含环链接的目录 | 老式 `SYS_lstat` 漏在「末段不跟随」名单外（musl x86_64 的 lstat 走的就是老式号） |
+| 7 | `lstat("dl/")`（末尾 `/`）看到的是链接而不是目录 | POSIX：末尾 `/` 强制跟随；只对 stat 族生效（rmdir/unlink 跟随会对目标动手） |
+
+`bench/ldr_symlink_test.sh` 是 #6/#7 的差分回归：新旧 loader 各跑一遍 diff，
+新版每一行都与 Linux 语义一致；逃逸用例（指向宿主路径的链接、`../../..` 越界）
+结果不变。
+
+### 20.5 还能做但这次没做的
+
+- **openat2(RESOLVE_IN_ROOT)**：内核一次完成「以 rootfs 为根」的解析，可把路径类
+  的逐段 readlinkat 全部省掉（stat 预计接近 trap 成本 + 1 次 syscall）。没做的原因：
+  App 进程的 zygote seccomp 是否放行 openat2 需要在真机 App 里验证（adb shell
+  域没有那层过滤器，测不出来）；bind 映射与 /proc 透传也要重新对齐语义。
+- ~~dirfd 相对路径每次都 readlink `/proc/self/fd/N`~~ —— 已做，见 §20.9（不缓存 fd→路径，
+  改为按目录 (dev, ino) 缓存「可走快速路径」的校验结果，无需拦 close/dup 族）。
+- trap 本身（信号投递 + sigreturn ≈ 0.7 µs）是这套架构的地板。
+- 已知但未改：从 rootfs **之外**的宿主目录启动 loader 时，guest 的 getcwd 返回宿主
+  路径（base 与 new 行为相同；App 启动前会 chdir 进 rootfs，所以实际不触发）。
+
+### 20.6 复现
+
+```sh
+# 编译基准（x86_64；aarch64 换 aarch64-linux-android28-clang）
+x86_64-linux-android28-clang -O2 -static -nostdlib -ffreestanding -fno-builtin \
+  -fno-stack-protector -fno-pie -Wl,-e,_start -o ldr_bench bench/ldr_bench.c
+# 推到设备：alpine.tar ldr_bench wl.sh(=bench/ldr_bench_wl.sh) symtest.sh 各 loader
+sh /data/local/tmp/ldrb/ldr_bench_setup.sh /data/local/tmp/ldrb
+sh /data/local/tmp/ldrb/ldr_bench.sh /data/local/tmp/ldrb 7 1 \
+   /data/local/tmp/ldrb/ldr_old /data/local/tmp/ldrb/ldr_new > bench.log
+python bench/ldr_bench_report.py bench.log            # 中位数表 + 对比列
+python tools/bpf_equiv_check.py old.inc new.inc x86_64 # 改 BPF 时必跑
+```
+
+### 20.7 与 PRoot 同机同基准对照（2026-12-16）
+
+条件：同一模拟器（Android 14 x86_64、kernel 6.1）、同一 rootfs（Alpine 3.20.3，软链已改相对）、
+同一份基准二进制、`bench/ldr_bench.sh` 5 轮交替、取中位。PRoot 用 Termux 官方包
+`proot 5.1.107.105`（x86_64，SHA256 已对官方索引核验），经 `bench/proot_wrap.c` 以
+`proot -r <rootfs> -w / -b /dev -b /proc -b /sys` 启动，PATH 与 loader 一样换成 Linux 标准 PATH。
+两种模式都测：Termux 默认的 **seccomp 加速**（`proot_sc`）与 **纯 ptrace**（`PROOT_NO_SECCOMP=1`，`proot_nosc`）。
+
+**基准用的是 `-DLDR_BENCH_CLOBBER_SAFE` 版**（每次 syscall 重新装载入参寄存器），原因见下面的寄存器问题；
+四个变体与原生基线全部 `*_fail = 0`。
+
+| 维度 | dsh_alpine（新） | PRoot seccomp 加速 | PRoot 纯 ptrace | 原生 |
+|---|---|---|---|---|
+| getpid（未登记） | 85.6 ns | 80.2 ns | 9.09 µs | 73.2 ns |
+| read /dev/zero | 117 ns | 121 ns | 32.0 µs | 112 ns |
+| stat 绝对路径 | **1.81 µs** | 112.7 µs（62×） | 37.2 µs | 698 ns |
+| stat 不存在 | **2.88 µs** | 10.1 µs | 14.0 µs | 783 ns |
+| access | **3.29 µs** | 10.7 µs | 13.7 µs | 971 ns |
+| open+read+close | **2.56 µs** | 83.9 µs（33×） | 468 µs | 1.43 µs |
+| openat(dirfd) | **3.86 µs** | 110.6 µs（29×） | 244 µs | 847 ns |
+| fstatat(dirfd) | **3.07 µs** | 147.6 µs（48×） | 35.8 µs | 367 ns |
+| readdir /bin | **18.9 µs** | 123 µs（6.5×） | 737 µs | 17.2 µs |
+| getcwd | **888 ns** | 139.6 µs | 27.7 µs | 124 ns |
+| 容器内 fork+exec | **708 µs** | 1.41 ms（2.0×） | 6.80 ms | 4.09 ms* |
+| spawn（宿主→容器 /bin/true） | **894 µs** | 7.90 ms（8.8×） | 10.3 ms | — |
+| 真实负载 wl.sh | **63.6 ms** | 211 ms（3.3×） | 798 ms（12.5×） | — |
+
+\* 原生 exec 跑的是 bionic 的 `/system/bin/true`（linker64 很重），不可直接比。
+
+**稳定性**：PRoot 的数字是双峰的 —— 同一维度各轮之间 8 µs ↔ 160 µs 来回跳（ptrace 每次停顿都要
+唤醒另一个进程，落在同核/异核差别巨大），上表的中位只是其中一个点。dsh_alpine 各轮波动 ≤ ±10%。
+PRoot seccomp 模式下「未登记」syscall 与原生一致（和我们一样靠 seccomp 预筛），差距全在被拦截的那部分。
+
+**寄存器问题（`bench/regs_probe.c`，guest 内直接看 syscall 返回后的 rdi/rsi/rdx/r10）**：
+
+| 变体 | 结果 |
+|---|---|
+| 原生 / dsh_alpine 新版 / PRoot 纯 ptrace | 全部保持 |
+| dsh_alpine 旧版 | **rdi 被换成返回值**（本次已修，§20.4 #2） |
+| **PRoot seccomp 加速（Termux 默认）** | **rsi 不恢复**：返回后指向 PRoot 写在 guest 栈上的翻译后路径（`0x2001e7 → 0x7ffd…`），newfstatat / faccessat / openat 都中 |
+
+后果与我们旧版那个 bug 同型：编译器按 ABI 把指针留在 rsi 里跨 syscall 复用时，第 2 次起拿到
+栈上已被覆盖的地址 —— 严格版 `ldr_bench` 在 PRoot seccomp 模式下 stat 20000 次失败 19999 次。
+musl/glibc 的普通函数调用每次都重新装载参数，所以日常命令不易踩到；内联 syscall 的循环（以及
+Go / Rust 的 raw syscall 路径）会踩到。尚未向上游报告。
+
+复现：
+
+```sh
+# 设备上（PRoot 包解到 $T/proot/usr，tmp 在 $T/proot/tmp）
+sh ldr_bench.sh $T 5 1 $T/ldr_old $T/ldr_new $T/proot_sc $T/proot_nosc > cmp.log
+$T/proot_sc $T/rootfs /lib/ld-musl-x86_64.so.1 /regs_probe   # 寄存器检查
+```
+
+### 20.8 与其他同类项目的对照（只引用各项目公开数据，2026-12-16 整理）
+
+这一节**没有实测别人的项目**：vroot 只有 aarch64 实现、alr 依赖 Termux + arm64、gVisor rootless
+需要 Android 没开的 user namespace，都跑不进 x86_64 模拟器；tawcroot 可以编 x86_64，但这次选择
+只引用公开数据。各家硬件、基准程序、rootfs 都不同，**绝对值不可比**，所以统一折算成两个
+相对量：
+
+- **×原生**：同一来源里「该实现 ÷ 原生」，越小越好；
+- **比 PRoot 快**：同一来源里「PRoot ÷ 该实现」。注意各家的 PRoot 环境差别很大 —— tawcroot
+  是在桌面 Linux 上测的 PRoot（stat 17 µs），Android 上的 PRoot 慢得多（stat 50–150 µs，且双峰），
+  所以这一列在 Android 来源里天然更大，**跨来源只能看量级**。
+
+#### 微基准
+
+| 维度 | dsh_alpine（本项目） | tawcroot | vroot | gVisor systrap | PRoot（各来源） |
+|---|---|---|---|---|---|
+| 不拦截的 syscall | **1.17×** | 1.73× | —（getuid 被拦：6.8×） | 13.1× | 1.10× |
+| stat 绝对路径 | **2.6×**，比 PRoot 快 62× | 6.5×，快 7.5× | — | 15.0× | 48.6×（桌面）/ 161×（本机） |
+| fstatat(dirfd, 相对名) | 8.4×，快 48× | — | **4.6×**，快 59× | — | — |
+| open（+read）+close | **1.8×**¹，快 33× | 4.2×，快 3.4× | 3.4×，快 23.5× | 25.0× | 14.3×（桌面） |
+| readdir | **1.09×** | 1.40× | — | 5.5× | 2.1×（桌面） |
+| fork+exec | 比 PRoot 快 2.0× | 2.5×，**比 PRoot 慢 7%**² | — | 8.9× | 2.3×（桌面） |
+
+¹ 本项目的 open 维度含一次 64B read，会稀释比例；vroot / tawcroot 是纯 open+close。
+² tawcroot 自述原因：每次 guest execve 都重执行 tawcroot 本体并在子进程重建状态。
+tawcroot 那组数据的 tawcroot 本体还带 UBSan 插桩，对它偏不利。
+
+#### 端到端负载
+
+| 来源 | 负载 | ×原生 | 比 PRoot 快 |
+|---|---|---|---|
+| 本项目 | wl.sh（find + cat + `ls -lR` + 50 次 exec） | — | 3.3× |
+| 本项目 | 宿主→进容器跑一条命令 | — | 8.8× |
+| 本项目（旧数据，真机） | `git` 40 次 commit / tar 解压 / tar 打包 | — | 2.7× / 3.8× / 4.6× |
+| vroot | `git status`（1000 文件）/ Python 启动 + os.walk / GCC -O2 / tar 解压 | 1.84× / 1.53× / 1.77× / 2.94× | 3.8× / 6.6× / 3.0× / 10.8× |
+| alr | `git status`（10000 文件）/ 启动 `/bin/true` / `npm ci` | **1.09×** / 1.17× / — | 25.8× / 10.9× / 3.1× |
+
+#### 结论（只按上面能对齐的部分说）
+
+1. **不拦截的 syscall：本项目最低。** 1.17× 原生，tawcroot 1.73×。差别来自 BPF 能否进内核 seccomp
+   位图缓存 —— tawcroot 自己的 results.md 把多出的约 50 ns 归因于「序言读 IP 白名单 + 线性 JEQ 链」，
+   正是 §20.3 第 1 条修掉的东西。
+2. **绝对路径 stat / open：本项目与 vroot 同档，明显好于 tawcroot 公开数据**（2.6× / 1.8× 对 6.5× / 4.2×；
+   tawcroot 带 UBSan，真实差距会小一些）。
+3. **dirfd 相对路径：vroot 更好**（4.6× 对 8.4×）。原因已知：我们每次都 readlink `/proc/self/fd/N`
+   反查 dirfd 的 guest 路径（§20.5）。这是下一个最值得做的优化。
+4. **exec：本项目比 PRoot 快 2×，tawcroot 比 PRoot 慢 7%。** 两者都是「用户态 ELF 加载器 + 重执行」路线，
+   差距说明我们的 exec 路径（interp 缓存、文件映射装载，§4.3）更省；vroot 改走「内核真 execve + memfd 交接」，
+   没有公开 exec 微基准，无法比较。
+5. **端到端最接近原生的是 alr**（git status 1.09×），代价是覆盖面：它靠 LD_PRELOAD 拦 glibc，静态程序、
+   Go、uutils 原理上拦不到，要退回 tawcroot。本项目和 vroot、tawcroot 一样拦全部 syscall，不挑 libc。
+6. gVisor systrap 和我们用同一种拦截原语（SECCOMP_RET_TRAP + SIGSYS），但它把 syscall 交给独立的
+   Sentry 进程处理以换取隔离，所以每项都是 9–25× 原生 —— 它是安全沙箱，不是同一类产品。
+
+来源：tawcroot `tawcroot/perf/results.md`（wmww/tawc @30462e6，2026-06-10 x86_64 Ryzen 主机）、
+vroot README（qwerty123yucy/vroot，Android 16 arm64，原生列在 AVF 中测）、alr-termux README
+（Meapri/alr-termux，Android 16 arm64）、本项目 §20.2 / §20.7 / §五。
+
+### 20.9 dirfd 相对路径快速路径（2026-12-16）
+
+§20.8 里唯一明显落后的一项是 dirfd 相对路径（fstatat(dirfd) 8.4× 原生，vroot 4.6×）。
+慢路径每次要：readlink `/proc/self/fd/<dfd>` 反查宿主路径 → 映射回 guest 绝对路径 →
+**从 guest 根**逐段 readlinkat → 才发真正的 syscall。
+
+**做法**（`ldr_dirfd_fast`，两份源码一致）：满足以下全部条件时直接对 `(dfd, rel)` 发 syscall：
+
+1. `rel` 非空、相对、不以 `/` 结尾、不含 `..` 段；
+2. `dfd` 是目录，且其校验结果为「安全」：宿主路径在 rootfs 内、不是 bind 的宿主侧、
+   guest 路径不在 `/proc` `/sys` `/dev` 之下、且其下（含自身）没有任何 bind / 透传挂载点；
+   校验结果按目录 `(st_dev, st_ino)` 缓存（64 项，多线程安全的校验字），**命中时只多一次 fstat**；
+3. `rel` 的中间段不是符号链接（只查 rel 自己的段，不再从根查起）；末段同 §20.3 的 probe。
+
+任何一条不满足都回到原慢路径，且回退前没有任何副作用（试探用的 NOFOLLOW 失败不创建、不截断）。
+缓存不存路径，目录改名不影响正确性。
+
+**结果**（7 轮交替中位，同模拟器）：
+
+| 维度 | 优化前 | 优化后 | 变化 | 原生 |
+|---|---|---|---|---|
+| fstatat(dirfd, 相对名) | 3.44 µs（9.1×） | **1.54 µs（4.1×）** | **−55%** | 377 ns |
+| openat(dirfd, 相对名) | 4.10 µs（4.3×） | **2.10 µs（2.2×）** | **−49%** | 951 ns |
+| 其余维度 | — | — | 噪声内（±6%） | — |
+
+fstatat(dirfd) 从 §20.8 的「落后 vroot（4.6×）」变为略好于它。
+
+**正确性**：`bench/dirfd_test.c` + `bench/ldr_dirfd_test.sh` 做新旧差分（每个操作做两遍，第二遍命中缓存），
+覆盖相对 / 绝对 / 悬空 / 环链接、中间段目录链接、`..` 越界、指向宿主路径的链接、创建与删除、
+以根目录 / `/dev` / `/proc` 为 dirfd、以及继承来的宿主目录 fd（必须 EACCES）。唯一的差异是修正：
+
+- **`O_NOFOLLOW` 之前被忽略**：`open(链接, O_NOFOLLOW)` 打开了链接目标，Linux 应报 `-ELOOP`。
+  dirfd、`AT_FDCWD` 与 x86_64 老式 `open` 三条路径都已改为 `-ELOOP`。
+
+`bench/ldr_symlink_test.sh`、`bench/regs_probe.c`、wl.sh 均与优化前一致。
+
+**差分里看到、但本次没改的既有偏差**（新旧一致）：`open("文件/")` 成功（Linux 为 ENOTDIR）；
+`readlink("链接/")` 返回链接内容（Linux 为 EINVAL）；以 `/dev` `/proc` 透传目录为 dirfd 一律 EACCES。
+另：app 副本的 `is_host_passthrough` 仍是裸前缀比较（`/sys` 会命中 `/system`，guest 里 `ls /system`
+看到宿主目录），runtime 副本早已加了路径边界判断；这会改变 App 行为（GPU 桥接相关），需在真机 App
+里验证后再同步。

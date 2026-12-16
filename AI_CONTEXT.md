@@ -28,7 +28,7 @@
 
 ## 2026-11-28 · 工作区基线
 
-- `dsh-linux-runtime` 是独立 Git 仓库，公开可读，采用专有许可。`dsh_alpine` 是 DSH Mobile Linux 模式的执行层。它用 Android 宿主内核和 App 权限运行 Alpine（musl）或 Ubuntu（glibc）用户态，通过 ELF 装载与系统调用翻译提供 rootfs 视图。信任边界沿用 Android App 权限。
+- `dsh-linux-runtime` 是独立 Git 仓库，Public，采用 AGPL-3.0-only 许可（补丁前的历史版本曾采用专有许可）。`dsh_alpine` 是 DSH Mobile Linux 模式的执行层。它用 Android 宿主内核和 App 权限运行 Alpine（musl）或 Ubuntu（glibc）用户态，通过 ELF 装载与系统调用翻译提供 rootfs 视图。信任边界沿用 Android App 权限。
 - 相邻的 `../dsh-android` 负责 rootfs 下载和部署、DNS、引擎与终端启动，以及画面和输入集成。App 从其自身的 `app/src/main/jniLibs/<abi>/libdsh_alpine.so` 打包。两仓的 `dsh_alpine.c` 当前内容不同，Android 仓的 loader 历史已包含 `fc17bfa0`（2026-11-26 的 Python 环境与 Linux Bash 修复）。
 - Runtime 本地 `main` 为 `580ed8f`，`git rev-list --left-right --count origin/main...HEAD` 为 `0 1`。用 `git ls-remote` 独立核对 GitHub `main` 为 `c5b4e0f`。进入任务时 `src/dsh_alpine.c` 已修改（`228` 增、`27` 删），涉及启动诊断、路径翻译与 bind 路径存在性。`_t/`、`bench/coldstart/` 内的若干探针和 `scripts/gencache.sh` 为已有未跟踪文件。
 - README 的「仅 aarch64」是过时信息。`build/build.sh` 提供 `aarch64` 与 `x86_64` 两个目标，`build/` 下分别有已入库的产物。

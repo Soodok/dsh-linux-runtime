@@ -4,6 +4,12 @@
 `arm64-v8a` 和 `x86_64` 两种架构，最低系统版本为 Android 10。终端使用应用内
 的 xterm.js 和 Android PTY。
 
+## 下载与安装
+
+最新调试 APK 见 [Releases](https://github.com/Soodok/dsh-linux-runtime/releases/latest)。
+当前版本为 `0.1.28`（versionCode `29`），用 `adb install -r <apk>` 安装。校验和见发布页和
+仓库的 [`dist/SHA256SUMS.txt`](../dist/SHA256SUMS.txt)。
+
 ## 使用
 
 1. APK 内置 Alpine 3.24.4 和 Ubuntu Base 24.04.5 的 `arm64-v8a`、`x86_64` rootfs。首次启动只从 APK 资产解包到应用私有目录，不下载 rootfs；默认直接进入 Alpine 终端，另一个发行版在后台准备。
@@ -25,7 +31,7 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 Gradle 从同仓源码构建两个 ABI 的 loader 和 PTY 库，并打包 xterm.js、FitAddon
 及其 MIT 许可证。桌面首次准备时在所选发行版内编译帧、输入和 X11 兼容组件。
 调试 APK 使用 `targetSdkVersion 28`，用于执行应用私有目录内的 guest 程序。
-当前 UI 版本为 `0.1.21`（versionCode `22`）。调试 APK 约 72 MB，包含四个架构/发行版 rootfs 资产。
+当前 UI 版本为 `0.1.28`（versionCode `29`）。调试 APK 约 73 MB，包含四个架构/发行版 rootfs 资产。
 
 ## MCP 服务
 
@@ -34,8 +40,9 @@ Gradle 从同仓源码构建两个 ABI 的 loader 和 PTY 库，并打包 xterm.
 所有网卡，通知栏会常驻一条「DSH Linux MCP」通知（含 `Stop` 操作，点击通知正文
 直接回到配置对话框）。每个请求都需要配置界面显示的 Bearer token。
 
-Android 13 及以上首次启动服务时会弹出通知权限请求。若系统通知权限或渠道被关闭，
+首次启动 MCP 服务时，应用会显式请求通知权限；若系统通知权限或渠道被关闭，
 前台服务仍在运行，但通知栏不可见——此时请到系统设置→应用→DSH Linux→通知里打开。
+服务运行中重新打开 MCP 对话框会显示「通知已关闭 · 去设置」入口，可直接跳到该设置页。
 
 客户端可以使用以下配置：
 

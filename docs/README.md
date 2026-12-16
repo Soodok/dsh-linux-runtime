@@ -2,6 +2,7 @@
 
 | 文件 | 内容 |
 |---|---|
+| [android-app.md](./android-app.md) | Android 应用：安装、终端/桌面、MCP 服务、桌面快捷方式与构建 |
 | [mechanism.md](./mechanism.md) | 实现机制：seccomp、SIGSYS handler、自我重执行、ELF loader、DNS 改写、bionic 桥 |
 | [pitfalls.md](./pitfalls.md) | 26 个踩坑记录，每条含「症状 → 原因 → 修法」 |
 | [benchmark.md](./benchmark.md) | 测量纪律、基准代码、全部原始数据、复现步骤 |

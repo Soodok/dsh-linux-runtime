@@ -1,89 +1,53 @@
-# 贡献须知
+# 贡献指南
 
-本仓库是**专有软件**。提交贡献前请确认你接受以下条款（详见 [LICENSE](./LICENSE)）：
+DSH Linux Runtime 以 GNU Affero General Public License version 3（AGPL-3.0）
+发布。提交贡献前，请确认你有权提交相关内容，并愿意按照 AGPL-3.0 授权贡献。
 
-## 1. 版权转让
+## 代码来源
 
-提交 patch / PR 即表示你同意将贡献的**全部版权**转让给版权持有人，
-并确认你有权这么做（例如：不是从雇主处带出的代码、不是从别处复制）。
+提交的代码必须由贡献者原创，或已经取得与 AGPL-3.0 兼容的再发布权限。提交
+第三方代码时，请在提交说明或文件头中注明来源和原始许可证。
 
-## 2. 禁止 GPL 传染
+本仓库允许引入与 AGPL-3.0 兼容的自由软件代码。贡献者仍需保留第三方代码
+要求的版权声明、许可证文本和 NOTICE 内容。
 
-本仓库是专有许可。**任何 GPL / AGPL / LGPL 代码都不得提交**，
-包括但不限于：
+## 修改运行器
 
-- TAWC / tawcroot（GPL-3.0）
-- PRoot（GPL-2.0）
-- QEMU（GPL-2.0）
-- 任何标注 "or later" 的双许可项目（除非明确选择非 GPL 的那一侧）
+`src/dsh_alpine.c` 是免 root Linux 用户态运行器的核心实现。修改后请执行：
 
-一旦引入，整个 `src/dsh_alpine.c` 会被 GPL-3.0 覆盖，专有条款失效。
-提交前请注明代码来源；来自文档而非源码的可以参考，但要在 PR 里说明。
-
-## 3. 改动运行器必须注意
-
-`src/dsh_alpine.c` 有六条硬约束（见 README），任何一条被破坏都会导致
-运行时崩溃且**报错极不直观**。改完请：
-
-```bash
+```text
 ./build/build.sh "$NDK"
 $NDK/toolchains/llvm/prebuilt/*/bin/llvm-readelf -h build/libdsh_alpine.so
-# 必须仍是 Type: EXEC，Entry point 0x2000026...
 ```
 
-## 4. 改 BPF 表必须重新生成
+构建产物必须保持当前运行器所需的 `ET_EXEC` 类型和固定入口布局。
 
-`tools/bpf_tree.inc` 是 `tools/gen_bpf_tree.py` 的产物，内嵌在源码里。
-新增要拦的 syscall 时：
+## 修改 BPF 表
 
-1. 改 `tools/gen_bpf_tree.py` 的 `NR` 表
-2. `python tools/gen_bpf_tree.py > tools/bpf_tree.inc`
-3. 把源码里 `f[]` 数组整体替换为新内容（注意 `LOADER_BASE_HI` 的跳转偏移
-   由脚本算好，不要手改）
-4. `python tools/verify_bpf_semantics.py` 必须报 0 错误
+`tools/bpf_tree.inc` 是 `tools/gen_bpf_tree.py` 的生成文件。新增或调整 syscall
+规则时，请先修改生成脚本，再执行：
 
-## 5. 提交信息
+```text
+python tools/gen_bpf_tree.py > tools/bpf_tree.inc
+python tools/verify_bpf_semantics.py tools/bpf_tree.inc aarch64
+```
 
-中文或英文均可，但请写**为什么**而非只写「改了什么」。这个项目的每个改动
-背后通常都有一个真机踩坑，那条信息比代码本身更有价值。
+提交前需要确认生成表与源码中的嵌入内容一致。
 
----
+## 提交前检查
 
-## 版权转让的法律后果（请先读懂再提交）
+Android 应用修改至少运行：
 
-本仓库不接受「保留版权」的贡献。提交 PR 即表示你同意 [LICENSE](./LICENSE)
-第 6 条，其核心是：
+```text
+gradle -p android --offline :app:assembleDebug :app:testDebugUnitTest
+pwsh -NoProfile -File android/app/src/test/ApkContentsTest.ps1 `
+  android/app/build/outputs/apk/debug/app-debug.apk
+```
 
-1. **你把这些代码的所有权给了出去**，不只是授予使用许可。转让后你的贡献
-   不再属于你，你不能在其他项目里复用同一份代码（因为版权已转移）。
-2. **若无有效转让，则退化为永久、不可撤销、可再许可的授权**（第 6(c) 条）。
-   两条路的效果对使用者相同，但法律性质不同 —— 这是为了在部分法域下
-   「版权转让」不可执行时的兜底。
-3. **你放弃精神权利**（第 6(d) 条），意味着本项目可以不署名地使用你的贡献。
-   版权持有人**可以**署名（通常会在提交历史里保留 Author），但这不是义务。
-4. **你不获得报酬或股权**（第 6(e) 条）。
+运行器或过滤表修改还需要执行对应的 loader 构建、架构检查和语义检查。
 
-如果你只是想让代码被发现、想保留著作权、或希望自己的贡献能被其他项目复用，
-**请不要向本仓库提交 PR** —— 可以改为开 issue 描述思路，那不受第 6 条约束。
+## 许可
 
-## 检出前请先读 LICENSE
-
-很多人在 GitHub 上看到公开仓库就默认「可以 fork 改一改」。本仓库**不是**这样：
-
-- fork 用于阅读和提交 PR 是允许的（平台功能 + LICENSE 第 2(a)、2(e) 条）；
-- fork 后**修改并对外分发**是禁止的（第 3(b)、3(c) 条）；
-- fork 后**并入自己的产品**是禁止的（第 3(d) 条）；
-- 用这个仓库的代码**训练模型**是明确禁止的（第 3(f) 条）。
-
-单个文件（`src/dsh_alpine.c`）与仓库同龄、同版权人、同一份专有许可，
-不存在「某几个文件是 MIT」的例外。
-
-## 安全问题的报告方式
-
-本软件**不是安全沙箱**（[LICENSE](./LICENSE) 第 11 条）。请勿把它当作隔离
-不可信代码的机制来评估安全性 —— 那不是它的设计目标。
-
-但如果你发现的是**真实的实现缺陷**（越界、路径穿越、过滤器绕过、导致宿主任意
-文件读写的 bug），请通过
-[Issues](https://github.com/Soodok/Deepseek-Harness-Local-Android/issues) 报告，
-并注明版本与复现步骤。涉及可被利用的细节时，请先只描述影响、把 PoC 留到私下沟通。
+本仓库自有代码按 AGPL-3.0 授权。xterm.js、xterm-addon-fit、Apache Commons
+Compress、Android NDK 以及其他第三方组件继续适用各自随附的许可证。请不要
+删除版权声明、许可证文本或 NOTICE 内容。

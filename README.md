@@ -1,20 +1,11 @@
 # DSH Linux Runtime
 
-> ### ⚠️ 专有软件 / PROPRIETARY — NOT OPEN SOURCE
+> 本仓库自有代码按 GNU Affero General Public License version 3（AGPL-3.0）
+> 发布。完整条款见 [LICENSE](./LICENSE)，中文参考说明见
+> [LICENSE.zh-CN.md](./LICENSE.zh-CN.md)。
 >
-> 本仓库**不是开源项目**。代码公开是为了**可审查、可讨论**，不构成任何许可授予，
-> 也不构成对权利的放弃。
->
-> **可以**：阅读研究 / issue·PR 中引用有限片段讨论 / 用未修改副本自行编译并个人非商业运行 /
-> 运行官方构建 / 复现并发布基准数据（须注明来源）。
->
-> **不可以**：复制镜像 / 修改改编 / 分发再分发 / 并入其他产品 / 作为服务提供 /
-> 用作 AI 训练数据 / 开发竞品或提取设计重实现 / 去除声明 / 转让许可。
->
-> **商业使用须另行授权**（含企业内部生产性使用）。
->
-> 完整条款：[LICENSE](./LICENSE)（英文正本）· [中文译本](./LICENSE.zh-CN.md)。
-> 授权咨询请开 issue。
+> xterm.js、xterm-addon-fit、Apache Commons Compress、Android NDK 及其他第三方
+> 组件继续适用各自许可证，详见 [NOTICE](./NOTICE)。
 
 <br>
 
@@ -28,6 +19,8 @@
 ## 目录
 
 - [这是什么](#这是什么)
+- [下载](#下载)
+- [Android 应用](#android-应用)
 - [为什么不用现有方案](#为什么不用现有方案)
 - [性能](#性能)
 - [工作原理](#工作原理)
@@ -61,6 +54,27 @@ dsh_alpine --dsh-reexec-v1 \
 
 ---
 
+## 下载
+
+发布包在 [GitHub Releases](https://github.com/Soodok/dsh-linux-runtime/releases/latest)
+提供，当前最新版本为 `0.1.28`（调试 APK，约 73 MB）。校验和见发布页及
+[`dist/SHA256SUMS.txt`](./dist/SHA256SUMS.txt)。
+
+```sh
+adb install -r dsh-linux-runtime-0.1.28-debug.apk
+```
+
+源码和完整许可文本随仓库提供；分发修改版本时请遵守 AGPL-3.0 的源代码提供条款。
+
+---
+
+## Android 应用
+
+`android/` 提供独立的 DSH Linux 调试应用，包含 Alpine 和 Ubuntu 一键安装、交互终端
+以及支持触摸和键盘的 X11 桌面。构建和使用步骤见 [Android 应用文档](./docs/android-app.md)。
+
+---
+
 ## 为什么不用现有方案
 
 | 方案 | 免 root | 性能 | 问题 |
@@ -68,9 +82,9 @@ dsh_alpine --dsh-reexec-v1 \
 | `chroot` | ❌ | 原生 | 需 `CAP_SYS_ADMIN` |
 | user namespace | ✅ | 原生 | 多数安卓内核 `# CONFIG_USER_NS is not set` |
 | PRoot | ✅ | **IO 慢 20~30 倍** | 每 syscall 两次 ptrace 上下文切换 |
-| tawcroot | ✅ | 接近原生 | **GPL-3.0**，无法并入非 GPL 项目 |
+| tawcroot | ✅ | 接近原生 | **GPL-3.0**；本项目未使用其代码 |
 | QEMU user | ✅ | 慢 5~20 倍 | 指令级翻译 |
-| **dsh_alpine** | ✅ | **接近原生** | 专有许可，需授权才能复用 |
+| **dsh_alpine** | ✅ | **接近原生** | AGPL-3.0，修改后分发需提供对应源代码 |
 
 ---
 
@@ -197,7 +211,8 @@ guest（musl 或 glibc）—— 用宿主内核跑
 
 ```bash
 ./build/build.sh /path/to/ndk/28.2.13676358
-# 产物 build/libdsh_alpine.so
+./build/build.sh /path/to/ndk/28.2.13676358 x86_64
+# 产物 build/libdsh_alpine.so 和 build/libdsh_alpine-x86_64.so
 ```
 
 校验：
@@ -218,7 +233,7 @@ $NDK/toolchains/llvm/prebuilt/*/bin/llvm-readelf -h build/libdsh_alpine.so
 | 3 | `-ffreestanding -fno-builtin` | 阻止编译器把字节循环优化成 `memcpy` 调用 |
 | 4 | `-Wl,-z,max-page-size=0x20000` | Android 15+ 的 16 KB 页内核要求 |
 | 5 | 关掉 fortify 与 stack-protector | 会引用 libc 符号导致链接失败 |
-| 6 | 仅 aarch64 | 用 `register x0` 与 AArch64 ucontext 布局 |
+| 6 | aarch64 和 x86_64 | 各自使用对应的寄存器、ucontext 布局和过滤表 |
 
 ### 改 BPF 表
 
@@ -233,7 +248,8 @@ python tools/verify_bpf_semantics.py                    # 必须 0 错误
 ## 目录
 
 ```
-src/dsh_alpine.c              全部实现（2519 行，单文件 freestanding）
+android/                      独立 Android 应用
+src/dsh_alpine.c              loader 实现（单文件 freestanding）
 bench/bench_full.c            7 维基准程序（exec/io/stat/getpid/cpu/dir/write）
 bench/bench_run.sh            guest 内跑基准的封装
 tools/gen_bpf_tree.py         生成 seccomp BPF 二叉搜索树
@@ -251,7 +267,7 @@ docs/benchmark.md             测量纪律、原始数据、复现步骤
 
 | 限制 | 说明 |
 |---|---|
-| 仅 aarch64 | 实现是架构专属的，x86_64 编不过 |
+| 仅 64 位 | 支持 aarch64 与 x86_64 |
 | 需要 Android 10+ | 依赖 seccomp 与 `O_PATH` |
 | 无 SysV IPC | `# CONFIG_SYSVIPC` 未编译的内核上跑不了 PostgreSQL / MariaDB 服务端（PRoot 与 tawcroot 同样做不到） |
 | **不是安全沙箱** | 单进程设计，guest 里的恶意代码可以逃逸到宿主视角 |
@@ -262,25 +278,14 @@ docs/benchmark.md             测量纪律、原始数据、复现步骤
 
 ## 许可
 
-**Proprietary. All rights reserved.** 完整条款见 [LICENSE](./LICENSE)（英文正本）
-与 [LICENSE.zh-CN.md](./LICENSE.zh-CN.md)（中文参考译本）。
+本仓库自有代码按 AGPL-3.0 发布。你可以运行、研究、修改和分发本项目，但分发
+修改版本时需要提供许可证、版权声明和对应源代码。网络服务场景还需要遵守
+AGPL-3.0 第 13 条的源代码获取要求。
 
-| | |
-|---|---|
-| **可以**（无需付费/无需签约） | 阅读研究 · issue/PR 中引用有限片段讨论 · 用未修改副本自行编译并个人非商业运行 · 运行官方构建 · 复现并发布基准数据（须注明来源与链接） |
-| **不可以** | 复制/镜像/存储实质部分 · 修改改编（自用本地改动除外）· 分发/再分发/上架任何仓库 · 并入其他产品 · 作为服务向第三方提供 · **用作 AI 训练/评测数据** · 用于开发竞品或提取设计做独立重实现 · 去除声明 · 转让许可 |
-| **须另行授权** | 一切**商业使用**（含企业内部生产性使用）；评估用途无需授权，但一旦投入商业使用即失效 |
+第三方组件继续按各自许可证发布。APK 中的许可证文件位于
+`assets/licenses/`，仓库说明见 [NOTICE](./NOTICE)。
 
-**这不是开源项目**。仓库公开可读不等于放弃权利，也不等于授予开源许可 —— 详见
-LICENSE 第 1 条（权利保留）与第 2 条（有限许可的封闭清单）。
+贡献流程见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
 
-**贡献**：提交 PR 即视为同意第 6 条 —— 版权转让 + 声明无第三方代码 +
-不得引入任何 GPL/AGPL/LGPL 等互惠许可代码（详见 [CONTRIBUTING](./CONTRIBUTING.md)）。
-
-**不含第三方代码**：本实现为从零手写，未使用 TAWC / PRoot / QEMU / LXC 的任何代码 ——
-详见 [NOTICE](./NOTICE)。
-
-**安全边界**：本软件**不是安全沙箱**（单进程设计，guest 可触及宿主级资源），
-详见 LICENSE 第 11 条。
-
-商业许可或超范围授权：<https://github.com/Soodok/Deepseek-Harness-Local-Android/issues>
+本软件不是安全沙箱，运行器采用单进程设计，guest 程序可能触及 Android 应用
+权限范围内的宿主资源。

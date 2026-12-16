@@ -11,7 +11,7 @@ object McpProtocol {
     const val PROTOCOL_VERSION = "2025-11-25"
     private const val JSON_RPC_VERSION = "2.0"
     private const val SERVER_NAME = "dsh-linux-runtime"
-    private const val SERVER_VERSION = "0.1.21"
+    private const val SERVER_VERSION = "0.1.28"
 
     fun dispatch(json: String, context: McpProtocolContext = McpProtocolContext()): JSONObject? {
         val request = runCatching { JSONObject(json) }.getOrNull()
